@@ -119,6 +119,13 @@ function sheetPage(page: Page, imageBySlot: Map<number, string>) {
     const el = await imageEl(slot);
     return toClient(el.x + el.width / 2, el.y + el.height / 2);
   }
+  /** Where a click meets the picture itself. The sheet-hour suite leaves
+   * regions at random places in the first 70 % of a picture, each way; one
+   * on the centre takes the click, and rightly. */
+  async function bareSpot(slot: number) {
+    const el = await imageEl(slot);
+    return toClient(el.x + el.width * 0.85, el.y + el.height * 0.85);
+  }
   async function open(sheetId: string) {
     await page.goto(`${WEB}/s/${sheetId}`);
     await page.waitForFunction(
@@ -157,7 +164,7 @@ function sheetPage(page: Page, imageBySlot: Map<number, string>) {
     await seen(page, 'connect-handle');
     const hb = await handle.boundingBox();
     assert(hb, 'the connect handle has no box');
-    const b = await centre(toSlot);
+    const b = await bareSpot(toSlot);
     await page.mouse.move(hb.x + hb.width / 2, hb.y + hb.height / 2);
     await page.mouse.down();
     await page.mouse.move(b.x, b.y, { steps: 10 });
@@ -205,6 +212,7 @@ function sheetPage(page: Page, imageBySlot: Map<number, string>) {
     elements,
     imageEl,
     centre,
+    bareSpot,
     toClient,
     open,
     tool,
@@ -542,11 +550,7 @@ async function main(): Promise<void> {
       lineHit.startsWith('Connection'),
       `a click on the 8 -> 10 line where it was drawn selected "${lineHit}"`,
     );
-    const img9 = await M.imageEl(9);
-    const on9 = await M.toClient(
-      img9.x + img9.width / 2,
-      img9.y + img9.height / 2,
-    );
+    const on9 = await M.bareSpot(9);
     await m.mouse.click(on9.x, on9.y);
     await m.getByTestId('detail-panel').waitFor({ timeout: 5000 });
     const img8 = await M.imageEl(8);
@@ -714,12 +718,7 @@ async function main(): Promise<void> {
       (window as unknown as SheetWindow).__digsite.zoomToFit(),
     );
     await m.waitForTimeout(300);
-    // Low and right on image 4: its "find" region covers the centre.
-    const img4 = await M.imageEl(4);
-    const on4 = await M.toClient(
-      img4.x + img4.width * 0.85,
-      img4.y + img4.height * 0.85,
-    );
+    const on4 = await M.bareSpot(4);
     await m.mouse.click(on4.x, on4.y, { button: 'right' });
     const sheetMenu = m.getByTestId('sheet-context-menu');
     await sheetMenu.waitFor({ timeout: 3000 });
@@ -880,13 +879,13 @@ async function main(): Promise<void> {
         (window as unknown as SheetWindow).__digsite.select(ids[0] ?? ''),
       [(await M.imageEl(2)).id],
     );
-    const shift = await M.centre(3);
+    const shift = await M.bareSpot(3);
     await m.keyboard.down('Shift');
     await m.mouse.click(shift.x, shift.y);
     await m.keyboard.up('Shift');
     await m.waitForTimeout(200);
     await m.screenshot({ path: `${SHOTS}6d-captions-group.png` });
-    const on3 = await M.centre(3);
+    const on3 = await M.bareSpot(3);
     await m.mouse.move(on3.x + 5, on3.y + 5);
     await m.waitForTimeout(100);
     const cursor = await m
