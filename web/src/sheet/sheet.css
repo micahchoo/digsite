@@ -77,6 +77,27 @@
   }
 }
 
+/* The page is out of the room (room-link.ts): said for as long as it is so. */
+.sheet-offline {
+  position: absolute;
+  z-index: 6;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 24px);
+  padding: 8px 14px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-m);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-m);
+  color: var(--text-primary);
+  font-size: var(--text-s);
+  text-align: center;
+  text-wrap: balance;
+  pointer-events: none;
+}
+
 /* -- mode bar and keyboard panel (Toolbar.tsx, ShortcutsPanel.tsx) ---- */
 
 .sheet-mode-bar {

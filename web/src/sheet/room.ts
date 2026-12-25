@@ -1,15 +1,29 @@
-// The socket (docs/phases/2-sheet.md section 3): join, the scene in and
-// out, presence pointers and the peer roster. What the scene does in each
-// direction is sync.ts#createSceneSync; this hook holds the socket and the
+// The socket (docs/phases/2-sheet.md section 3): the scene in and out,
+// presence pointers and the peer roster. Staying joined is
+// room-link.ts#createRoomLink, what the scene does in each direction is
+// sync.ts#createSceneSync; this hook holds the socket and the
 // React state the page shows. Talks to the canvas only through
 // `CanvasHandle`.
-import type { PeersPayload, PointerBroadcastPayload } from '@digsite/shared';
+import type {
+  JoinedPayload,
+  PeersPayload,
+  PointerBroadcastPayload,
+} from '@digsite/shared';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { type Socket, io } from 'socket.io-client';
+import { io } from 'socket.io-client';
 import { SERVER_ORIGIN } from '../lib/api.ts';
 import type { CanvasHandle, SceneElement } from './canvas/types.ts';
 import { canSendPointer } from './presence.ts';
+import { type RoomLink, createRoomLink } from './room-link.ts';
 import { type SceneSync, createSceneSync } from './sync.ts';
+
+/** Long enough that a blink of the network says nothing. */
+const OFFLINE_AFTER_MS = 3_000;
+
+const after = (ms: number, fn: () => void) => {
+  const handle = window.setTimeout(fn, ms);
+  return () => window.clearTimeout(handle);
+};
 
 export interface Peer {
   id: string;
@@ -39,6 +53,8 @@ export interface RoomDeps {
 
 export interface Room {
   denied: string | null;
+  /** Edits have not been reaching the server for OFFLINE_AFTER_MS. */
+  offline: boolean;
   peers: Peer[];
   peerPointers: PointerBroadcastPayload[];
   getStatus: () => RoomStatus;
@@ -54,7 +70,7 @@ export interface Room {
 export function useRoom(deps: RoomDeps): Room {
   const { sheetId, getHandle, loadImages, onRemoteChange } = deps;
 
-  const socketRef = useRef<Socket | null>(null);
+  const linkRef = useRef<RoomLink | null>(null);
   const syncRef = useRef<SceneSync | null>(null);
   const lastPointerSentRef = useRef<number | null>(null);
   const statusRef = useRef<RoomStatus>({
@@ -68,6 +84,7 @@ export function useRoom(deps: RoomDeps): Room {
   const rerender = useCallback(() => bumpTick((n) => n + 1), []);
 
   const [denied, setDenied] = useState<string | null>(null);
+  const [offline, setOffline] = useState(false);
   const [peers, setPeers] = useState<Peer[]>([]);
   const [peerPointers, setPeerPointers] = useState<PointerBroadcastPayload[]>(
     [],
@@ -78,13 +95,25 @@ export function useRoom(deps: RoomDeps): Room {
     if (!sheetId) return;
     let cancelled = false;
     const socket = io(SERVER_ORIGIN, { withCredentials: true });
-    socketRef.current = socket;
+    setDenied(null);
+    setOffline(false);
+    let cancelOffline: (() => void) | null = null;
+    const present = (inRoom: boolean) => {
+      if (inRoom) {
+        cancelOffline?.();
+        cancelOffline = null;
+        setOffline(false);
+      } else {
+        cancelOffline ??= after(OFFLINE_AFTER_MS, () => setOffline(true));
+      }
+    };
+    present(false);
     let pendingJoinedPeers: string[] | null = null;
     let receivedPeerRoster = false;
     const sync = createSceneSync({
       scene: getHandle,
       send: (elements) => {
-        socketRef.current?.emit('scene', { elements });
+        if (!linkRef.current?.send('scene', { elements })) return;
         statusRef.current = {
           ...statusRef.current,
           lastEmitAt: Date.now(),
@@ -121,23 +150,21 @@ export function useRoom(deps: RoomDeps): Room {
     });
     syncRef.current = sync;
 
-    socket.on('join-denied', ({ reason }: { reason: string }) => {
-      if (cancelled) return;
-      setDenied(reason);
-      socket.disconnect();
-    });
-
-    socket.on(
-      'joined',
-      ({
-        elements,
-        peers: joinedPeers,
-      }: { elements: unknown[]; peers: string[] }) => {
-        if (cancelled) return;
+    linkRef.current = createRoomLink<JoinedPayload>(socket, sheetId, {
+      joined: ({ elements, peers: joinedPeers }) => {
         pendingJoinedPeers = joinedPeers;
+        receivedPeerRoster = false;
+        sync.catchUp(elements);
         void sync.receive(elements);
       },
-    );
+      denied: (reason) => {
+        cancelOffline?.();
+        setDenied(reason);
+      },
+      present,
+      dropped: () => sync.sendAll(),
+      after,
+    });
 
     // `peers` carries {id,name} objects (PeersPayload, phase 2 section 3)
     // — the stub sends them too; `users` (ids only) is read as a fallback
@@ -173,14 +200,13 @@ export function useRoom(deps: RoomDeps): Room {
       void sync.receive(remote, { delta: true });
     });
 
-    socket.emit('join', { sheetId });
-
     return () => {
       cancelled = true;
       sync.stop();
       syncRef.current = null;
-      socket.disconnect();
-      socketRef.current = null;
+      cancelOffline?.();
+      linkRef.current?.stop();
+      linkRef.current = null;
     };
   }, [sheetId]);
 
@@ -192,18 +218,17 @@ export function useRoom(deps: RoomDeps): Room {
 
   const sendPointer = useCallback(
     (x: number, y: number, selectedIds: string[]) => {
-      const socket = socketRef.current;
-      if (!socket) return;
       const now = Date.now();
       if (!canSendPointer(now, lastPointerSentRef.current)) return;
-      lastPointerSentRef.current = now;
-      socket.emit('pointer', { x, y, selectedIds });
+      if (linkRef.current?.send('pointer', { x, y, selectedIds }))
+        lastPointerSentRef.current = now;
     },
     [],
   );
 
   return {
     denied,
+    offline,
     peers,
     peerPointers,
     getStatus: () => ({ ...statusRef.current }),

@@ -7,9 +7,11 @@
 import { type ReactNode, useCallback, useEffect, useState } from 'react';
 import { Link, Outlet } from 'react-router';
 import { Icon } from '../components/Icon.tsx';
+import { PageBoundary } from '../components/PageBoundary.tsx';
 import { api } from '../lib/api.ts';
 import { authClient, useSession } from '../lib/auth.ts';
 import { modalOpen } from '../lib/modal.ts';
+import { preloadPagesWhenIdle } from '../pages/lazy-pages.ts';
 import { ChannelColumn } from './ChannelColumn.tsx';
 import { GroupRail } from './GroupRail.tsx';
 import { QuickSwitcher } from './QuickSwitcher.tsx';
@@ -42,6 +44,8 @@ export function Shell() {
     window.__digsiteShell = window.__digsiteShell ?? { mounts: 0 };
     window.__digsiteShell.mounts += 1;
   }, []);
+
+  useEffect(() => preloadPagesWhenIdle(), []);
 
   // Close the mobile drawer / tablet right panel whenever the route
   // changes — otherwise a link tapped inside the drawer would leave it
@@ -147,7 +151,9 @@ export function Shell() {
         />
         <div className="shell-page" data-testid="shell-page">
           <RightColumnSetter value={setRightContent}>
-            <Outlet context={route} />
+            <PageBoundary key={route.kind}>
+              <Outlet context={route} />
+            </PageBoundary>
           </RightColumnSetter>
         </div>
       </div>

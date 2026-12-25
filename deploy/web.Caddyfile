@@ -1,6 +1,22 @@
 :80 {
 	root * /srv
-	encode gzip
-	try_files {path} /index.html
-	file_server
+	encode zstd gzip
+
+	# Vite names each of these by its content, so a name never changes
+	# meaning and a browser may keep it for good. A name from an older
+	# build is a real 404: answered with index.html, that page would be
+	# kept for a year as the script it is not.
+	handle /assets/* {
+		@exists file
+		header @exists Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+
+	# Everything else keeps its name across builds: ask each time (the
+	# answer is a 304 when nothing changed).
+	handle {
+		try_files {path} /index.html
+		header Cache-Control "no-cache"
+		file_server
+	}
 }

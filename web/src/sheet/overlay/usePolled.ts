@@ -1,7 +1,8 @@
 // A value read from the projection on an interval (CONTEXT.md "Projection":
 // "Seconds of lag, by design"). A failed read keeps the last answer; the
-// next tick tries again. `refresh` reads now, after a change this page made.
+// next tick tries again. A hidden page does not read. `refresh` reads now, after a change this page made.
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { whileVisible } from '../../lib/polling.ts';
 
 export const POLL_MS = 3000;
 
@@ -28,8 +29,7 @@ export function usePolled<T>(
     const gen = ++generation.current;
     if (!key) return;
     void poll(key, gen);
-    const id = window.setInterval(() => void poll(key, gen), POLL_MS);
-    return () => window.clearInterval(id);
+    return whileVisible(() => void poll(key, gen), POLL_MS);
   }, [key, poll]);
 
   const refresh = useCallback(() => {

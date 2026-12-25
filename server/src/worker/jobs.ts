@@ -1,7 +1,7 @@
 // The three job kinds (docs/phases/1-map.md "Upload as a worker" and
 // "Materialised coarse levels"): `ladder` (decode, cap at 4096, paint,
 // mark ready), `rank-rebuild` (debounced per board, rebuilds every sort
-// this board has ever had ranked), `materialise` (writes z <= -3 tiles to
+// of this board that is still in use), `materialise` (writes z <= -3 tiles to
 // disk for one sort), plus `embed`, `arrange` and `folder-import`. Every
 // job is queued through worker/schedule.ts; worker/index.ts only claims
 // and retries them; it does not know what a job means.
@@ -11,7 +11,7 @@ import { boardChanged, pagesRepainted } from '../boards/change.ts';
 import { type LadderPaint, paintLadderMany } from '../boards/ladder.ts';
 import { materialiseSort } from '../boards/materialise.ts';
 import { originalKey } from '../boards/paths.ts';
-import { ensureRank } from '../boards/ranks.ts';
+import { refreshSortsInUse } from '../boards/ranks.ts';
 import { pool } from '../db/pool.ts';
 import { env } from '../env.ts';
 import { MODEL, toVectorText } from '../meaning/model.ts';
@@ -177,17 +177,8 @@ async function runRankRebuildJob(
   payload: Record<string, unknown>,
 ): Promise<void> {
   const boardId = payload.boardId as string;
-  const { rows } = await pool.query(
-    'SELECT sort_id FROM board_rank_state WHERE board_id = $1',
-    [boardId],
-  );
-  for (const row of rows) {
-    const sort = parseSortId(row.sort_id);
-    if (!sort) continue;
-    const { built } = await ensureRank(boardId, sort);
-    if (built) {
-      await schedule('materialise', { boardId, sortId: toSortId(sort) });
-    }
+  for (const sort of await refreshSortsInUse(boardId)) {
+    await schedule('materialise', { boardId, sortId: toSortId(sort) });
   }
 }
 
@@ -197,6 +188,16 @@ async function runMaterialiseJob(
   const boardId = payload.boardId as string;
   const sort = parseSortId(payload.sortId as string);
   if (!sort) return;
+  // Drawn since this was queued: a worker stopped mid-draw leaves its job
+  // to be taken up again, and the next server start queues another. The
+  // second would first delete the tiles the first is being read from.
+  const { rows } = await pool.query(
+    `SELECT 1 FROM board_rank_state
+     WHERE board_id = $1 AND sort_id = $2
+       AND NOT stale AND materialised_at IS NOT NULL`,
+    [boardId, payload.sortId],
+  );
+  if (rows[0]) return;
   await materialiseSort(boardId, sort);
 }
 
@@ -223,10 +224,13 @@ export const GROUP = perPage(Math.max(...LADDER) as LadderSize);
  * unit; every other job is a unit of its own. */
 export async function planUnits(jobs: ClaimedJob[]): Promise<Unit[]> {
   const ladder = jobs.filter((job) => job.kind === 'ladder');
-  const { rows } = await pool.query(
-    'SELECT id, slot FROM images WHERE id = ANY($1::uuid[])',
-    [ladder.map((job) => job.payload.imageId as string)],
-  );
+  const { rows } =
+    ladder.length === 0
+      ? { rows: [] }
+      : await pool.query(
+          'SELECT id, slot FROM images WHERE id = ANY($1::uuid[])',
+          [ladder.map((job) => job.payload.imageId as string)],
+        );
   const slotOf = new Map(rows.map((row) => [row.id as string, row.slot]));
   const groups = new Map<string, ClaimedJob[]>();
   for (const job of ladder) {

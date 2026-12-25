@@ -13,6 +13,7 @@ import type { FindFilterClause, FindFilterOp } from '@digsite/shared/api';
 // below. 'list' (a jsonb array) gets its own `has` op.
 import { pool } from '../db/pool.ts';
 import { ensurePropertyIndex, isValidPropertyKey } from './property-index.ts';
+import type { Build } from './ranks.ts';
 
 export type FilterOp = FindFilterOp;
 const FILTER_OPS: ReadonlySet<string> = new Set([
@@ -31,7 +32,32 @@ export type FilterClause = FindFilterClause;
 
 type PropType = 'text' | 'number' | 'boolean' | 'date' | 'list' | 'unknown';
 
-async function propertyTypeOf(boardId: string, key: string): Promise<PropType> {
+// A property's type is read off every image of the board, 0.3 s at a
+// million, and a pan with a find open asks for each window. Remembered per
+// build: a change to a property ends in a new one (change.ts). Not
+// property-keys.ts's memo, which only a board page load fills.
+const types = new Map<string, Promise<PropType>>();
+const TYPES_KEPT = 512;
+
+function propertyTypeOf(
+  { boardId, order }: Build,
+  key: string,
+): Promise<PropType> {
+  // A swept order has no version to remember by.
+  if (!order.version) return scanType(boardId, key);
+  const id = `${boardId}:${order.version}:${key}`;
+  const known = types.get(id);
+  if (known) return known;
+  const type = scanType(boardId, key);
+  types.set(id, type);
+  if (types.size > TYPES_KEPT)
+    types.delete(types.keys().next().value as string);
+  // A failed scan is not an answer to keep.
+  type.catch(() => types.delete(id));
+  return type;
+}
+
+async function scanType(boardId: string, key: string): Promise<PropType> {
   const { rows } = await pool.query(
     `SELECT jsonb_typeof(properties -> $2) AS t,
        bool_and(properties->>$2 ~ '^\\d{4}-\\d{2}-\\d{2}$') AS all_dates
@@ -87,7 +113,7 @@ export type BuiltFilter = { sql: string; params: unknown[] };
 export class FilterRefused extends Error {}
 
 export async function buildFilterSql(
-  boardId: string,
+  build: Build,
   clauses: FilterClause[],
   paramOffset: number,
 ): Promise<BuiltFilter> {
@@ -105,7 +131,7 @@ export async function buildFilterSql(
     if (!FILTER_OPS.has(clause.op)) {
       throw new FilterRefused(`bad filter op: ${clause.op}`);
     }
-    const type = await propertyTypeOf(boardId, clause.key);
+    const type = await propertyTypeOf(build, clause.key);
     if (type === 'unknown') {
       // Not an error (a client may filter on a property that doesn't
       // (yet) exist on this board, or one with mixed types) — a clause
@@ -120,7 +146,7 @@ export async function buildFilterSql(
     }
 
     try {
-      await ensurePropertyIndex(boardId, clause.key, type);
+      await ensurePropertyIndex(build.boardId, clause.key, type);
     } catch {
       // best-effort, see property-index.ts's own comment.
     }

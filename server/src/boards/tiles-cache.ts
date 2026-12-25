@@ -7,7 +7,12 @@ const BUDGET_BYTES = 64 * 1024 * 1024;
 
 /** `version` is the order the tile was composed from (ranks.ts
  * RankOrder.version), so a hit can say which build it shows. */
-type Entry = { buf: Buffer; boardId: string; version: string };
+type Entry = {
+  buf: Buffer;
+  boardId: string;
+  sortId: string;
+  version: string;
+};
 export type ComposedTile = { buf: Buffer; version: string };
 const cache = new Map<string, Entry>();
 let bytes = 0;
@@ -39,6 +44,7 @@ export function getComposedTile(url: string): ComposedTile | undefined {
 export function setComposedTile(
   url: string,
   boardId: string,
+  sortId: string,
   buf: Buffer,
   since: string,
   version: string,
@@ -46,7 +52,7 @@ export function setComposedTile(
   if (composedGeneration(boardId) !== since) return false;
   const existing = cache.get(url);
   if (existing) bytes -= existing.buf.length;
-  cache.set(url, { buf, boardId, version });
+  cache.set(url, { buf, boardId, sortId, version });
   bytes += buf.length;
   while (bytes > BUDGET_BYTES && cache.size > 0) {
     const oldestKey = cache.keys().next().value as string;
@@ -65,10 +71,15 @@ export function invalidateAllComposedTiles(): void {
   bytes = 0;
 }
 
-export function invalidateComposedTiles(boardId: string): void {
+/** Of `sortIds`, or of every sort. The generation is the board's either
+ * way: a compose under way for another sort is served and not stored. */
+export function invalidateComposedTiles(
+  boardId: string,
+  sortIds?: readonly string[],
+): void {
   generations.set(boardId, (generations.get(boardId) ?? 0) + 1);
   for (const [k, v] of cache) {
-    if (v.boardId === boardId) {
+    if (v.boardId === boardId && (sortIds?.includes(v.sortId) ?? true)) {
       bytes -= v.buf.length;
       cache.delete(k);
     }

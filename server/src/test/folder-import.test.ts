@@ -23,6 +23,7 @@ import { pool } from '../db/pool.ts';
 import { env } from '../env.ts';
 import { resetRoomForTest } from '../storage/room.ts';
 import { drain } from '../worker/index.ts';
+import { statementsDuring } from './queries.ts';
 
 let root = '';
 let outside = '';
@@ -200,5 +201,38 @@ describe('folder import', () => {
       [boardId],
     );
     expect(count[0].n).toBe(5);
+  });
+
+  test('a folder already imported moves the cursor once, not per file', async () => {
+    env.IMPORT_ROOTS = [root];
+    const { rows } = await pool.query(
+      `INSERT INTO boards (org_id, name, open, created_by, image_count)
+       VALUES ('org-import-again', 'again', true, 'tester', 0) RETURNING id`,
+    );
+    const boardId = rows[0].id;
+    const trip = join(root, 'again');
+    await mkdir(trip);
+    for (let i = 0; i < 6; i++) {
+      await writeFile(join(trip, `${i}.png`), await png(20 + i * 30));
+    }
+    const first = await startFolderImport(boardId, 'tester', trip);
+    const stored = await statementsDuring(() => runFolderImportBatch(first.id));
+    // One marking when the first lands, then at most one a second.
+    const marks = stored.statements.filter((s) => /SET stale = true/.test(s));
+    expect(marks.length).toBeGreaterThan(0);
+    expect(marks.length).toBeLessThan(6);
+
+    await writeFile(join(trip, '3.png'), await png(250));
+    const second = await startFolderImport(boardId, 'tester', trip);
+    const { statements } = await statementsDuring(() =>
+      runFolderImportBatch(second.id),
+    );
+    // Files 0-2, file 3, files 4-5, and the end of the batch.
+    expect(
+      statements.filter((s) => /UPDATE folder_imports/.test(s)).length,
+    ).toBe(4);
+    const after = await folderImport(boardId, second.id);
+    expect(after).toMatchObject({ state: 'done', imported: 1, unchanged: 5 });
+    await drain();
   });
 });

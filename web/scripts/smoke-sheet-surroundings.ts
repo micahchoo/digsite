@@ -36,12 +36,12 @@ async function main() {
     .click();
   await page.waitForURL(/\/s\/s1$/);
   console.log('PASS: previous and next follow board sheet order');
-  await page.route('**/sheets/s2/foreign', async (route) => {
+  await page.route('**/sheets/s2/surroundings', async (route) => {
     const response = await route.fetch();
-    const payload = (await response.json()) as {
-      regions: Array<Record<string, unknown>>;
-      edges: unknown[];
+    const answer = (await response.json()) as {
+      foreign: { regions: Array<Record<string, unknown>> };
     };
+    const payload = answer.foreign;
     const base = payload.regions.find((region) => region.imageId === 'img-8');
     if (base) {
       for (const [id, label, sourceId] of [
@@ -58,7 +58,7 @@ async function main() {
         });
       }
     }
-    await route.fulfill({ response, body: JSON.stringify(payload) });
+    await route.fulfill({ response, body: JSON.stringify(answer) });
   });
   await page.getByRole('button', { name: 'Next sheet: Faces' }).click();
   await page.waitForURL(/\/s\/s2$/);

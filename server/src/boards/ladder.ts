@@ -404,11 +404,27 @@ async function loadPageCanvas(
     canvas.height = PAGE;
   }
   const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#222';
-  ctx.fillRect(0, 0, PAGE, PAGE);
+  blankPage(ctx);
   const bytes = await storageFromEnv().get(key);
   if (bytes) ctx.putImageData(await decodePage(bytes), 0, 0);
   return canvas;
+}
+
+const BLANK = new ImageData(
+  new Uint8ClampedArray([0x22, 0x22, 0x22, 255]),
+  1,
+  1,
+);
+
+/** A page nothing is painted on, as a missing page file reads. The one
+ * pixel put after the fill is not decoration: a canvas that was only
+ * filled is copied whole, 4 MB, by every draw FROM it, and kept until the
+ * destination is encoded. Coarse tiles of a 15,000-image board whose pages
+ * were missing took 47 GB (canvas-holds-its-sources.md). */
+export function blankPage(ctx: ReturnType<Canvas['getContext']>): void {
+  ctx.fillStyle = '#222';
+  ctx.fillRect(0, 0, PAGE, PAGE);
+  ctx.putImageData(BLANK, 0, 0);
 }
 
 /** A stored page as pixels, decoded by libvips — never by @napi-rs/canvas.

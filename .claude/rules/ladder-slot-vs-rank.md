@@ -51,6 +51,9 @@ ms, measured 2026-09-21 (`../prototype/board/RESULTS.md`).
   board's `board_rank_state` rows stale; the next read rebuilds with one
   `string_agg(int4send(slot) ORDER BY …)`. Patching ranks in place per
   upload is how position and order drift apart.
+  A change that commits DURING a build is not in it, so the build stays
+  stale (`rebuildRank` compares the row's `xmin`). Never mark with
+  `AND NOT stale`: the mark must touch the row even when it is stale.
 - **Ranks are read from the decoded order, never joined in SQL.** Readers
   that filter (find) filter `images` and map slots through `rankOf`;
   sections sorts with the same `orderExpr` the build used. Measured on a

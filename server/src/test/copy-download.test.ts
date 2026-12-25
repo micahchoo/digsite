@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 // POST /boards/:id/images/copy and GET /boards/:id/images/download over
 // HTTP. A copy goes through intake (names, properties and kept camera
 // sources travel; a second copy is skipped with where each picture is).
@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import sharp from 'sharp';
 import { createHttpServer } from '../app.ts';
 import { pool } from '../db/pool.ts';
+import { storageFromEnv } from '../storage/index.ts';
 
 const HEIC = join(import.meta.dir, 'fixtures', 'split-64x48.heic');
 let server: Server;
@@ -99,10 +100,33 @@ describe('copy and download', () => {
     ).json()) as { id: string }[];
     const ids = uploaded.map((u) => u.id);
 
+    // One original in memory at a time: each is stored before the next is
+    // read. All read first, 200 of 10 MB took 2.3 GB of the API.
+    const trips: string[] = [];
+    const proto = Object.getPrototypeOf(storageFromEnv());
+    const { get, put } = proto;
+    const spies = [
+      spyOn(proto, 'get').mockImplementation(function (
+        this: unknown,
+        ...a: unknown[]
+      ) {
+        if (String(a[0]).includes(`${from}/original`)) trips.push('read');
+        return get.apply(this, a);
+      }),
+      spyOn(proto, 'put').mockImplementation(function (
+        this: unknown,
+        ...a: unknown[]
+      ) {
+        if (String(a[0]).includes(`${to}/original`)) trips.push('store');
+        return put.apply(this, a);
+      }),
+    ];
     const first = await request('POST', `/boards/${to}/images/copy`, {
       fromBoardId: from,
       imageIds: ids,
     });
+    for (const spy of spies) spy.mockRestore();
+    expect(trips).toEqual(['read', 'store', 'read', 'store', 'read', 'store']);
     expect(first.status).toBe(202);
     const copied = (await first.json()) as {
       images: { id: string }[];

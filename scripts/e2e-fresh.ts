@@ -3,7 +3,7 @@
 // running `digsite-db` container, migrates, seeds through the real HTTP API
 // (server/src/seed.ts's own pattern), starts server and web on free ports
 // with a temp DATA_DIR, runs the scripted e2e suites
-// (e2e/src/{upload-queue,board-selection,run,groups-life,sheet-hour}.ts), then tears
+// (e2e/src/{upload-queue,board-selection,run,groups-life,sheet-hour,sheet-reconnect}.ts), then tears
 // everything down: stops both processes, drops the database, deletes the
 // temp dir. Exits nonzero on any suite failure or setup error.
 //
@@ -41,6 +41,7 @@ const SUITE_PATHS = [
   'src/run.ts',
   'src/groups-life.ts',
   'src/sheet-hour.ts',
+  'src/sheet-reconnect.ts',
   // CONTEXT.md "Making sense", walked through the real app as people would.
   'src/sense-claims.ts',
   // Last: it gives outsider@example.test a new password.

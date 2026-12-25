@@ -41,6 +41,29 @@ export async function membersOfGroup(
   return rows;
 }
 
+/** A group's name; '' when it is gone. */
+export async function groupNameOf(
+  orgId: string,
+  db: Pool = pool,
+): Promise<string> {
+  const { rows } = await db.query(
+    'SELECT name FROM "organization" WHERE id = $1',
+    [orgId],
+  );
+  return rows[0]?.name ?? '';
+}
+
+export async function memberCountOf(
+  orgId: string,
+  db: Pool = pool,
+): Promise<number> {
+  const { rows } = await db.query(
+    'SELECT count(*)::int AS n FROM "member" WHERE "organizationId" = $1',
+    [orgId],
+  );
+  return rows[0].n;
+}
+
 /** The plugin's member row id, which its remove-member route wants. */
 export async function memberIdOf(
   userId: string,

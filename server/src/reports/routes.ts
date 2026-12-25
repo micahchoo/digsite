@@ -32,7 +32,8 @@ import {
   reportForViewing,
   sheetForEditing,
 } from '../access/index.ts';
-import { previewOf } from '../boards/routes.ts';
+import { pictureType, previewOf } from '../boards/routes.ts';
+import { sendZip } from '../boards/send-zip.ts';
 import { pool } from '../db/pool.ts';
 import { env } from '../env.ts';
 import {
@@ -273,13 +274,7 @@ export function registerReportRoutes(router: Router) {
     const report = await reportForViewing(userId, param(ctx, 'id'));
     const data = keptData(report);
     const file = `${data.title.replace(/[^\p{L}\p{N} ._-]/gu, '') || 'report'} evidence.zip`;
-    ctx.res.writeHead(200, {
-      'Content-Type': 'application/zip',
-      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(file)}`,
-      'Cache-Control': 'private, no-store',
-    });
-    await writeBundle(data, report.board_id, (chunk) => ctx.res.write(chunk));
-    ctx.res.end();
+    await sendZip(ctx, file, (add) => writeBundle(data, report.board_id, add));
   });
 
   router.del('/reports/:id', async (ctx) => {
@@ -391,7 +386,7 @@ export function registerReportRoutes(router: Router) {
     const buf = image ? await previewOf(image) : null;
     if (!buf) return json(ctx.res, 404, { error: 'picture not available' });
     ctx.res.writeHead(200, {
-      'Content-Type': 'image/png',
+      'Content-Type': pictureType(buf),
       'Cache-Control': 'private, max-age=300',
       'X-Robots-Tag': 'noindex',
     });

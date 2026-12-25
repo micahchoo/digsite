@@ -42,11 +42,12 @@ import { pool } from '../db/pool.ts';
 import { env } from '../env.ts';
 import { deletePrefix, storageFromEnv } from '../storage/index.ts';
 import { Semaphore } from '../util/semaphore.ts';
-import { setResidentSort } from './coarse-cache.ts';
+import { residentGeneration, setResidentSort } from './coarse-cache.ts';
 import { publish } from './invalidation.ts';
-import { decodePage, ladderPageKey } from './ladder.ts';
+import { blankPage, decodePage, ladderPageKey } from './ladder.ts';
 import { coarseTilesPrefix } from './paths.ts';
 import { rankOrder } from './ranks.ts';
+import { TILE_TYPE } from './tile-encoding.ts';
 import { PENDING_COLOR, materialisedTileKey } from './tiles.ts';
 
 const MATERIALISE_ZOOMS = ZOOMS.filter((z) => z <= -3);
@@ -220,8 +221,7 @@ async function paintPageDirect(
   dstCtx: ReturnType<Canvas['getContext']>,
 ): Promise<void> {
   const key = ladderPageKey(boardId, s, page);
-  dstCtx.fillStyle = '#222';
-  dstCtx.fillRect(0, 0, PAGE, PAGE);
+  blankPage(dstCtx);
   const bytes = await storageFromEnv().get(key);
   // ladder.ts#decodePage: the canvas library cannot read every page it wrote.
   if (bytes) dstCtx.putImageData(await decodePage(bytes), 0, 0);
@@ -242,7 +242,8 @@ function sizesNeeded(): LadderSize[] {
 
 /** Scatters one ladder size's pages into every tile that needs them: decode
  * a page once, then for each of its slots draw into the right cell of the
- * right tile at every zoom this size serves. */
+ * right tile at every zoom this size serves. False when `overtaken` said
+ * to stop. */
 async function scatterSize(
   boardId: string,
   s: LadderSize,
@@ -251,9 +252,10 @@ async function scatterSize(
   pendingSlots: Uint8Array,
   tiles: Map<string, TileEntry>,
   budget: MaterialiseBudget,
-): Promise<void> {
+  overtaken: () => Promise<boolean>,
+): Promise<boolean> {
   const zooms = zoomsForSize(s);
-  if (zooms.length === 0) return;
+  if (zooms.length === 0) return true;
   const capacity = perPage(s);
   const maxPage = Math.floor((count - 1) / capacity);
 
@@ -271,6 +273,7 @@ async function scatterSize(
     const pageCanvas = createCanvas(PAGE, PAGE);
 
     for (let page = 0; page <= maxPage; page++) {
+      if (page % CHECK_EVERY_PAGES === 0 && (await overtaken())) return false;
       // In @napi-rs/canvas 0.1.100, repeated decoded-Image draws into a
       // reused destination canvas retain native memory. Reset the reusable
       // surface between pages; fillRect in paintPageDirect resets pixels
@@ -310,6 +313,7 @@ async function scatterSize(
         }
       }
     }
+    return true;
   } finally {
     budget.release(pageBytes);
   }
@@ -407,7 +411,7 @@ class EncodePool {
             }
             puts.push(
               storage
-                .put(entry.key, png, 'image/png')
+                .put(entry.key, png, TILE_TYPE)
                 .finally(() => budget.release(png.byteLength)),
             );
           }
@@ -441,6 +445,25 @@ class EncodePool {
 // once, and four concurrent materialises after a restart OOM-killed a
 // worker under a 4 GB cap within two seconds (the soak, 2026-09-23).
 const oneAtATime = new Semaphore(1);
+
+// 64 MB of decoded pages, 0.1 s or so: often enough to stop soon, and far
+// apart enough to cost nothing.
+const CHECK_EVERY_PAGES = 16;
+
+/** Whether `version` is still the build of (board, sort), and not stale. */
+async function isCurrent(
+  boardId: string,
+  sid: string,
+  version: string,
+): Promise<boolean> {
+  const { rows } = await pool.query(
+    `SELECT 1 FROM board_rank_state
+     WHERE board_id = $1 AND sort_id = $2 AND built_at::text = $3
+       AND NOT stale`,
+    [boardId, sid, version],
+  );
+  return rows.length > 0;
+}
 
 /** Marks (board, sort) materialised — only if its current build is still
  * `version`, the one whose order the tiles were drawn from, and it is not
@@ -497,7 +520,7 @@ async function materialiseSortNow(
   const tiles = allocateTiles(boardId, sid, count, budget);
   // The order drawn, and its build: only that build may be stamped
   // materialised at the end (stampMaterialised).
-  const order = await rankOrder(boardId, sort);
+  const order = await rankOrder(boardId, sort, false);
 
   if (count > 0) {
     // The sort's whole order, already a flat slot -> rank Int32Array, so
@@ -512,8 +535,13 @@ async function materialiseSortNow(
     );
     for (const r of pendingRows) pendingSlots[r.slot as number] = 1;
 
+    // A change to the board makes the rest of the work useless: the tiles
+    // could not be stamped, and another draw is on its way. With uploads
+    // trickling in, most drawing was of this kind.
+    const overtaken = async () =>
+      !(await isCurrent(boardId, sid, order.version));
     for (const s of sizesNeeded()) {
-      await scatterSize(
+      const drawn = await scatterSize(
         boardId,
         s,
         count,
@@ -521,7 +549,16 @@ async function materialiseSortNow(
         pendingSlots,
         tiles,
         budget,
+        overtaken,
       );
+      if (drawn) continue;
+      for (const { canvas } of tiles.values()) {
+        // Never encoded, so the resize is what lets go of the pages drawn
+        // into it (canvas-holds-its-sources.md).
+        canvas.width = TILE;
+        releaseMaterialiseTileCanvas(canvas);
+      }
+      return { tiles: 0, ms: performance.now() - start };
     }
   }
 
@@ -545,6 +582,7 @@ async function materialiseSortNow(
     for (const entry of entries) releaseMaterialiseTileCanvas(entry.canvas);
   }
 
+  const since = residentGeneration(boardId);
   if (!(await stampMaterialised(boardId, sid, order.version))) {
     // The order moved on while these tiles were drawn. The files stay on
     // disk unstamped, so nothing serves them; the rebuild that moved the
@@ -564,9 +602,9 @@ async function materialiseSortNow(
       );
     residentTiles.set(`${entry.z}/${entry.x}-${entry.y}`, entry.png);
   }
-  setResidentSort(boardId, sid, residentTiles, order.version);
+  setResidentSort(boardId, sid, residentTiles, order.version, since);
   // Installed here; any other process may hold the previous files.
-  await publish({ kind: 'materialised', boardId });
+  await publish({ kind: 'materialised', boardId, sortIds: [sid] });
 
   return { tiles: entries.length, ms: performance.now() - start };
 }

@@ -21,6 +21,7 @@ import type {
   ArchiveSheetResponse,
   BoardFootprint,
   BoardImage,
+  BoardImagesByIdsRequest,
   BoardSummary,
   CopyImagesRequest,
   CopyImagesResponse,
@@ -44,10 +45,9 @@ import type {
   GetRepliesResponse,
   GetSectionsResponse,
   GetSheetElementsResponse,
-  GetSheetForeignResponse,
-  GetSheetReachResponse,
   GetSheetResponse,
   GetSheetRowsResponse,
+  GetSheetSurroundingsResponse,
   GetStatsResponse,
   ImageMetadata,
   InviteRequest,
@@ -253,10 +253,19 @@ export const api = {
     request<ListGroupThreadsResponse>(
       `/groups/${groupId}/sheets${includeArchived ? '?archived=1' : ''}`,
     ),
+  /** The same list without who has been in each sheet, which the server
+   * reads out of every sheet's stored scene. */
+  listGroupThreadNames: (groupId: string) =>
+    request<ListGroupThreadsResponse>(
+      `/groups/${groupId}/sheets?participants=0`,
+    ),
 
   // -- boards ----------------------------------------------------------------
   listBoards: (groupId: string) =>
     request<ListBoardsResponse>(`/groups/${groupId}/boards`),
+  /** The same, each with a few of its newest pictures to show. */
+  listBoardsWithPreviews: (groupId: string) =>
+    request<ListBoardsResponse>(`/groups/${groupId}/boards?previews=1`),
   createBoard: (groupId: string, body: CreateBoardRequest) =>
     request<CreateBoardResponse>(`/groups/${groupId}/boards`, post(body)),
   getBoard: (boardId: string) =>
@@ -421,11 +430,12 @@ export const api = {
       `/boards/${boardId}/imports/${importId}/resume`,
       post({}),
     ),
-  // Phase 2 section 4: see ListBoardImagesByIdsResponse's header comment —
-  // `ids`/per-image `rank` are not in the real server's contract yet.
+  /** Those images in that order, each with its rank. A POST because a
+   * selection of more than about 435 ids does not fit in a URL. */
   getBoardImagesByIds: (boardId: string, sort: string, ids: string[]) =>
     request<ListBoardImagesByIdsResponse>(
-      `/boards/${boardId}/images?sort=${encodeURIComponent(sort)}&ids=${ids.map(encodeURIComponent).join(',')}`,
+      `/boards/${boardId}/images/by-ids`,
+      post({ sort, ids } satisfies BoardImagesByIdsRequest),
     ),
   /** Every connection meaning `relation` (aliases too) across the board's
    * sheets, and the pictures it joins: the web of one relation, whole. */
@@ -516,6 +526,9 @@ export const api = {
     request<ListSheetsResponse>(
       `/boards/${boardId}/sheets${includeArchived ? '?archived=1' : ''}`,
     ),
+  /** The same list without who has been in each sheet. */
+  listSheetNames: (boardId: string) =>
+    request<ListSheetsResponse>(`/boards/${boardId}/sheets?participants=0`),
   markSheetSeen: (sheetId: string) =>
     request<MarkSheetSeenResponse>(`/sheets/${sheetId}/seen`, post({})),
   archiveSheet: (sheetId: string) =>
@@ -534,10 +547,8 @@ export const api = {
     request<SheetFootprint>(`/sheets/${sheetId}/footprint`),
   getSheetElements: (sheetId: string) =>
     request<GetSheetElementsResponse>(`/sheets/${sheetId}/elements`),
-  getSheetForeign: (sheetId: string) =>
-    request<GetSheetForeignResponse>(`/sheets/${sheetId}/foreign`),
-  getSheetReach: (sheetId: string) =>
-    request<GetSheetReachResponse>(`/sheets/${sheetId}/reach`),
+  getSheetSurroundings: (sheetId: string) =>
+    request<GetSheetSurroundingsResponse>(`/sheets/${sheetId}/surroundings`),
   getSheetRows: (sheetId: string) =>
     request<GetSheetRowsResponse>(`/sheets/${sheetId}/rows`),
   // CONTEXT.md "Report": what a scope's claims say (server reports/).

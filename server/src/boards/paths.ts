@@ -16,14 +16,20 @@ export function originalKey(boardId: string, sha256: string): string {
   return `boards/${boardId}/originals/${sha256}`;
 }
 
-/** `GET /images/:id/preview`'s encode-once cache — a PNG of the original
- * scaled to at most 1024px on its longer side, keyed by the same sha256 as
- * the original (so two images sharing one original share one preview too). */
 /** A camera file kept beside the JPEG intake made from it (intake.ts). */
 export function sourceKey(boardId: string, sha256: string): string {
   return `boards/${boardId}/sources/${sha256}`;
 }
 
+/** `GET /images/:id/preview`'s encode-once cache — a WebP of the original
+ * scaled to at most 1024px on its longer side, keyed by the same sha256 as
+ * the original (so two images sharing one original share one preview too).
+ * An encoding that changes needs a new key, or the old pictures stay. */
 export function previewKey(boardId: string, sha256: string): string {
+  return `boards/${boardId}/previews/${sha256}.webp`;
+}
+
+/** Where previews were kept as PNG. Read by nothing; deleted when met. */
+export function pngPreviewKey(boardId: string, sha256: string): string {
   return `boards/${boardId}/previews/${sha256}.png`;
 }

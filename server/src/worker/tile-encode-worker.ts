@@ -27,6 +27,7 @@
 // compounding across passes the way materialise.ts's own main-thread
 // destination-tile canvases did before this same round pooled those too.
 import { ImageData, createCanvas } from '@napi-rs/canvas';
+import { encodeTile } from '../boards/tile-encoding.ts';
 
 type InMsg = {
   width: number;
@@ -45,7 +46,7 @@ self.onmessage = (ev: MessageEvent<InMsg>) => {
     0,
     0,
   );
-  const png = canvas.encodeSync('png');
+  const png = encodeTile(canvas);
   const out = png.buffer.slice(
     png.byteOffset,
     png.byteOffset + png.byteLength,

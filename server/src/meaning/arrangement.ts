@@ -1,3 +1,4 @@
+import type { Sort } from '@digsite/shared/board/sort';
 // A board's arrangement by meaning (CONTEXT.md "Arrangement"):
 // images.meaning_pos, the place of each embedded image in the `meaning`
 // sort, and images.meaning_group, the run of the map it belongs to. The
@@ -17,11 +18,16 @@
 // must be a new build (.claude/rules/tile-pixels-change-the-build.md).
 import { boardChanged } from '../boards/change.ts';
 import { pool } from '../db/pool.ts';
+import { schedule } from '../worker/schedule.ts';
 import { arrange } from './arrange.ts';
 import { boardVectors } from './embeddings.ts';
 import { type Embed, bestTerms } from './labels.ts';
 import { MODEL } from './model.ts';
 
+const MEANING_SORTS: readonly Sort[] = [
+  { key: 'meaning', dir: 'asc' },
+  { key: 'meaning', dir: 'desc' },
+];
 const WRITE_BATCH = 20_000;
 /** New pictures are placed one by one only while they are at most this
  * many and at most INCREMENTAL_SHARE of those already placed; past
@@ -61,7 +67,13 @@ export async function arrangeBoard(
     mode = 'full';
     count = await arrangeFully(boardId, options.embed);
   }
-  if (mode !== 'none' || cleared > 0) await boardChanged(boardId);
+  if (mode !== 'none' || cleared > 0) {
+    // Only the meaning sort reads what was written. Said of every sort, the
+    // coarse tiles an upload had just had drawn were thrown away by the
+    // arrangement half a minute behind it, and drawn by nobody.
+    await boardChanged(boardId, MEANING_SORTS);
+    await schedule('rank-rebuild', { boardId });
+  }
   return { mode, placed: count, ms: performance.now() - start };
 }
 

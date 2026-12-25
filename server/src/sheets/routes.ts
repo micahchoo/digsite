@@ -13,6 +13,7 @@ import type {
   GetSheetReachResponse,
   GetSheetResponse,
   GetSheetRowsResponse,
+  GetSheetSurroundingsResponse,
   GetStatsResponse,
   ListSheetsResponse,
   MarkSheetSeenResponse,
@@ -78,12 +79,17 @@ export function registerSheetRoutes(router: Router) {
        ORDER BY s.created_at`,
       [boardId, includeArchived],
     );
-    const people = await participantsOf(rows.map((r) => r.id));
+    // Reading participants opens every sheet's stored scene, so a caller
+    // that does not show them says so: `?participants=0`.
+    const people =
+      ctx.url.searchParams.get('participants') === '0'
+        ? null
+        : await participantsOf(rows.map((r) => r.id));
     const response: ListSheetsResponse = rows.map((r) => ({
       id: r.id,
       name: r.name,
       createdAt: r.created_at.toISOString(),
-      participants: people.get(r.id) ?? [],
+      ...(people ? { participants: people.get(r.id) ?? [] } : {}),
       imageCount: Number(r.image_count),
       savedAt: r.saved_at ? r.saved_at.toISOString() : null,
       archived: r.archived,
@@ -212,18 +218,22 @@ export function registerSheetRoutes(router: Router) {
       name: r.name,
       missing: r.missing,
     }));
-    const { rows: snapRows } = await pool.query(
-      'SELECT saved_at FROM sheet_snapshots WHERE sheet_id = $1',
-      [sheet.id],
+    // The board's name and group with it: the shell around a sheet shows
+    // both, and used to fetch the whole board to learn them.
+    const { rows: around } = await pool.query(
+      `SELECT b.name, b.org_id, ss.saved_at FROM boards b
+       LEFT JOIN sheet_snapshots ss ON ss.sheet_id = $1
+       WHERE b.id = $2`,
+      [sheet.id, sheet.board_id],
     );
     const response: GetSheetResponse = {
       id: sheet.id,
       name: sheet.name,
       boardId: sheet.board_id,
+      boardName: around[0]?.name,
+      groupId: around[0]?.org_id,
       images,
-      savedAt: snapRows[0]?.saved_at
-        ? snapRows[0].saved_at.toISOString()
-        : null,
+      savedAt: around[0]?.saved_at ? around[0].saved_at.toISOString() : null,
     };
     json(ctx.res, 200, response);
   });
@@ -383,6 +393,20 @@ export function registerSheetRoutes(router: Router) {
       sheet.id,
       sheet.board_id,
     );
+    json(ctx.res, 200, response);
+  });
+
+  // GET /sheets/:id/surroundings: foreign and reach in one answer. An open
+  // sheet asks for both every few seconds; asked apart, each repeated the
+  // session and access reads, which cost more than the claims.
+  router.get('/sheets/:id/surroundings', async (ctx) => {
+    const userId = requireAuth(ctx);
+    const sheet = await sheetForEditing(userId, param(ctx, 'id'));
+    const [foreign, reach] = await Promise.all([
+      foreignOn(sheet.id),
+      reachOf(sheet.id, sheet.board_id),
+    ]);
+    const response: GetSheetSurroundingsResponse = { foreign, reach };
     json(ctx.res, 200, response);
   });
 

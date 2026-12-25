@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
+import type { ServerResponse } from 'node:http';
 // Boards (CONTEXT.md "Board", "Image", "Tile"). See docs/design.md
 // "Routes / Boards" for the fixed route shapes.
-import type { ServerResponse } from 'node:http';
+import { IDS_CAP } from '@digsite/shared/api';
 import type {
   AliasesResponse,
   AllowlistRequest,
@@ -8,6 +10,7 @@ import type {
   BoardFootprint,
   BoardImage,
   BoardImageWithRank,
+  BoardImagesByIdsRequest,
   BoardSummary,
   CopyImagesResponse,
   CreateBoardRequest,
@@ -55,7 +58,6 @@ import {
 } from '@digsite/shared/board/grid';
 import { ladderAddress } from '@digsite/shared/board/ladder';
 import {
-  type PropertyType,
   type Sort,
   parseSortId,
   sortId as toSortId,
@@ -83,6 +85,7 @@ import { pool } from '../db/pool.ts';
 import { env } from '../env.ts';
 import { recordActivity } from '../groups/activity.ts';
 import {
+  type Ctx,
   RequestBodyTooLargeError,
   type Router,
   json,
@@ -100,9 +103,9 @@ import { duplicateGroups } from '../meaning/sweep.ts';
 import { recordTileCache } from '../metrics.ts';
 import { presignedGetUrl, storageFromEnv } from '../storage/index.ts';
 import { Semaphore } from '../util/semaphore.ts';
-import { schedule } from '../worker/schedule.ts';
-import { boardChanged } from './change.ts';
-import { COPY_MAX, examineCopies } from './copy.ts';
+import { retryFailed, schedule } from '../worker/schedule.ts';
+import { changeBoard } from './change.ts';
+import { COPY_MAX, type CopySkip, examineCopies } from './copy.ts';
 import { extractRegion, parseFraction } from './extract.ts';
 import { type FilterClause, FilterRefused } from './filter.ts';
 import { FIND_WINDOW_MAX, findRanks } from './find.ts';
@@ -115,8 +118,9 @@ import {
 import { type Examined, examine, storeAll } from './intake.ts';
 import { withPage } from './ladder.ts';
 import { metadataOf } from './metadata.ts';
-import { originalKey, previewKey, sourceKey } from './paths.ts';
+import { originalKey, pngPreviewKey, previewKey, sourceKey } from './paths.ts';
 import { isProperties } from './properties.ts';
+import { propertyKeysOf } from './property-keys.ts';
 import {
   type Build,
   buildOf,
@@ -124,12 +128,13 @@ import {
   forceRebuildRank,
   imageIdsInRankBand,
   imageIdsInRankRange,
-  imagesInRankOrder,
   orderToken,
   rankOf,
+  slotsInRankOrder,
 } from './ranks.ts';
 import { removeBoard, removeImage } from './removal.ts';
 import { sectionsFor } from './sections.ts';
+import { sendZip } from './send-zip.ts';
 import { tileFor } from './tiles.ts';
 import { detectImageType } from './validate.ts';
 import {
@@ -138,9 +143,9 @@ import {
   putAlias,
   vocabularyOf,
 } from './vocabulary.ts';
-import { ZipWriter, uniqueNames } from './zip.ts';
+import { uniqueNames } from './zip.ts';
 
-const SELECTION_CAP = 5000;
+const SELECTION_CAP = IDS_CAP;
 const DOWNLOAD_MAX_FILES = 500;
 const DOWNLOAD_MAX_BYTES = 2e9;
 const UUID_RE =
@@ -195,9 +200,16 @@ async function originalPreview(
         fit: 'inside',
         withoutEnlargement: true,
       })
-      .png()
+      // A photo's preview is about a tenth of the PNG it was until
+      // 2026-12-24. 90, not less: coloured small text and thin lines are
+      // what lossy WebP blurs first. The original is what is evidence;
+      // nothing reads a preview's pixels as data.
+      // effort 2: about 30 ms less CPU a photograph than the default 4, for
+      // 1 % more bytes (5 % on a screenshot).
+      .webp({ quality: 90, effort: 2 })
       .toBuffer();
-    await storage.put(cachedKey, buf, 'image/png');
+    await storage.put(cachedKey, buf, 'image/webp');
+    await storage.delete(pngPreviewKey(boardId, sha256)).catch(() => {});
     return buf;
   });
 }
@@ -222,6 +234,12 @@ export async function previewOf(image: {
   } catch {
     return null;
   }
+}
+
+/** The type of a picture this server drew: previews and tiles are WebP,
+ * ladder cells and older files PNG. */
+export function pictureType(picture: Buffer): string {
+  return `image/${detectImageType(picture) ?? 'png'}`;
 }
 
 /** The fallback when the original is gone (CONTEXT.md "Missing" — the
@@ -296,6 +314,29 @@ async function statsForBoards(
   );
 }
 
+/** Up to three pictures to show for each board: those of its newest six
+ * that are painted and still there. Read from the upload index, not from
+ * a rank order: a group page is not somebody using each board's sort, and
+ * must not build it or keep it warm. No NULLS LAST, which the index
+ * cannot serve. */
+async function newestPictures(
+  boardIds: string[],
+): Promise<Map<string, string[]>> {
+  if (boardIds.length === 0) return new Map();
+  const { rows } = await pool.query<{ board_id: string; ids: string[] }>(
+    `SELECT b.id AS board_id, array_agg(n.id ORDER BY n.uploaded_at DESC, n.slot) AS ids
+     FROM unnest($1::uuid[]) AS b(id)
+     CROSS JOIN LATERAL (
+       SELECT id, uploaded_at, slot, status, missing FROM images
+       WHERE board_id = b.id ORDER BY uploaded_at DESC, slot LIMIT 6
+     ) n
+     WHERE n.status = 'ready' AND NOT n.missing
+     GROUP BY b.id`,
+    [boardIds],
+  );
+  return new Map(rows.map((r) => [r.board_id, r.ids.slice(0, 3)]));
+}
+
 function toBoardSummary(b: BoardRow, stats: BoardStats): BoardSummary {
   return {
     id: b.id,
@@ -308,7 +349,29 @@ function toBoardSummary(b: BoardRow, stats: BoardStats): BoardSummary {
   };
 }
 
-function toBoardImage(i: ImageRow): BoardImage {
+/** What toBoardImage reads. Not `*`: a row also holds the whole EXIF
+ * record and the search text, which no list of images shows. */
+const BOARD_IMAGE_COLUMNS = `id, slot, name, width, height, uploaded_at,
+  properties, missing, status, error, source_sha256, source_format, source_bytes`;
+
+type BoardImageRow = Pick<
+  ImageRow,
+  | 'id'
+  | 'slot'
+  | 'name'
+  | 'width'
+  | 'height'
+  | 'uploaded_at'
+  | 'properties'
+  | 'missing'
+  | 'status'
+  | 'error'
+  | 'source_sha256'
+  | 'source_format'
+  | 'source_bytes'
+>;
+
+function toBoardImage(i: BoardImageRow): BoardImage {
   return {
     id: i.id,
     slot: i.slot,
@@ -348,33 +411,7 @@ async function sortableKeysFor(
     if (arrangement.placed === 0)
       await schedule('arrange', { boardId }, 'soon');
   }
-  const { rows } = await pool.query(
-    `SELECT e.key, jsonb_typeof(e.value) AS t,
-       bool_and(CASE WHEN jsonb_typeof(e.value) = 'string'
-         THEN e.value #>> '{}' ~ '^\\d{4}-\\d{2}-\\d{2}$' ELSE false END) AS dates
-     FROM images i, jsonb_each(i.properties) e
-     WHERE i.board_id = $1
-     GROUP BY e.key, jsonb_typeof(e.value)`,
-    [boardId],
-  );
-  const typesByKey = new Map<string, Map<string, boolean>>();
-  for (const r of rows) {
-    const entry = typesByKey.get(r.key) ?? new Map<string, boolean>();
-    entry.set(r.t, r.dates === true);
-    typesByKey.set(r.key, entry);
-  }
-  for (const [propKey, types] of typesByKey) {
-    if (types.size !== 1) continue; // mixed JSON types: not sortable
-    const jsonType = [...types.keys()][0];
-    let type: PropertyType | null = null;
-    if (jsonType === 'string') {
-      type = types.get(jsonType) ? 'date' : 'text';
-    } else if (jsonType === 'number') type = 'number';
-    else if (jsonType === 'boolean') type = 'boolean';
-    else if (jsonType === 'array') type = 'list';
-    if (!type) continue;
-    keys.push({ key: { property: propKey, type }, label: propKey });
-  }
+  keys.push(...(await propertyKeysOf(boardId)));
   return keys;
 }
 
@@ -391,17 +428,66 @@ function sayOrder(res: ServerResponse, build: Build): void {
   res.setHeader('X-Order-Version', build.token);
 }
 
+/** A picture a browser may keep for five minutes — also how long one it
+ * holds outlives the reader's access — and then ask about again without
+ * being sent it again. The tag is of the BYTES, not the image's sha256:
+ * one sha256 has more than one preview over time (a ladder cell, then the
+ * real one), and the worker may cap an original in place. */
+function sendPicture(ctx: Ctx, bytes: Buffer, type: string): void {
+  const tag = `"${createHash('sha256').update(bytes).digest('base64url').slice(0, 27)}"`;
+  const headers = { 'Cache-Control': 'private, max-age=300', ETag: tag };
+  // A proxy that compresses marks the tag weak; it is the same picture.
+  if (ctx.req.headers['if-none-match']?.replace(/^W\//, '') === tag) {
+    ctx.res.writeHead(304, headers);
+    ctx.res.end();
+    return;
+  }
+  ctx.res.writeHead(200, { ...headers, 'Content-Type': type });
+  ctx.res.end(bytes);
+}
+
+/** Exactly those images, in the order asked, each with its rank. */
+async function imagesByIds(
+  ctx: Ctx,
+  boardId: string,
+  sort: Sort,
+  wanted: string[],
+): Promise<ListBoardImagesByIdsResponse> {
+  const build = await buildOf(boardId, sort);
+  sayOrder(ctx.res, build);
+  const { rows } = await pool.query(
+    `SELECT ${BOARD_IMAGE_COLUMNS} FROM images
+     WHERE board_id = $1 AND id = ANY($2::uuid[])`,
+    [boardId, wanted],
+  );
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const images: BoardImageWithRank[] = wanted
+    .map((id) => byId.get(id))
+    .filter((r): r is NonNullable<typeof r> => !!r)
+    .map((r) => {
+      // Uploaded after this build: not on the map yet, so no rank.
+      const rank = rankOf(build.order, r.slot);
+      return { ...toBoardImage(r), rank: rank < 0 ? undefined : rank };
+    });
+  return { images };
+}
+
 export function registerBoardRoutes(router: Router) {
   router.get('/groups/:id/boards', async (ctx) => {
     const userId = requireAuth(ctx);
     const boards = await boardsForListing(userId, param(ctx, 'id'));
-    const stats = await statsForBoards(boards.map((b) => b.id));
-    const response: ListBoardsResponse = boards.map((b) =>
-      toBoardSummary(
+    const ids = boards.map((b) => b.id);
+    const [stats, previews] = await Promise.all([
+      statsForBoards(ids),
+      ctx.url.searchParams.get('previews') === '1' ? newestPictures(ids) : null,
+    ]);
+    const response: ListBoardsResponse = boards.map((b) => ({
+      ...toBoardSummary(
         b,
         stats.get(b.id) ?? { sheetCount: 0, lastActivity: null },
       ),
-    );
+      ...(previews ? { previewImageIds: previews.get(b.id) ?? [] } : {}),
+    }));
     json(ctx.res, 200, response);
   });
 
@@ -671,12 +757,12 @@ export function registerBoardRoutes(router: Router) {
     if (!limit.allowed) {
       return tooManyRequests(ctx.res, 'upload', limit.retryAfter);
     }
-    const { ready, skipped } = await examineCopies(
-      body.fromBoardId,
+    const skipped: CopySkip[] = [];
+    const { images, full } = await storeAll(
       boardId,
-      ids as string[],
+      userId,
+      examineCopies(body.fromBoardId, boardId, ids as string[], skipped),
     );
-    const { images, full } = await storeAll(boardId, userId, ready);
     if (full) return json(ctx.res, 413, full);
     const response: CopyImagesResponse = { images, skipped };
     return json(ctx.res, 202, response);
@@ -730,19 +816,13 @@ export function registerBoardRoutes(router: Router) {
     });
     const names = uniqueNames(chosen.map((r) => r.name as string));
     const file = `${board.name.replace(/[^\p{L}\p{N} ._-]/gu, '') || 'images'}.zip`;
-    ctx.res.writeHead(200, {
-      'Content-Type': 'application/zip',
-      'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(file)}`,
-      'Cache-Control': 'private, no-store',
-    });
-    const zip = new ZipWriter((chunk) => ctx.res.write(chunk));
     const storage = storageFromEnv();
-    for (const [i, row] of chosen.entries()) {
-      const bytes = await storage.get(originalKey(boardId, row.sha256));
-      if (bytes) zip.add(names[i] as string, bytes);
-    }
-    zip.finish();
-    ctx.res.end();
+    await sendZip(ctx, file, async (add) => {
+      for (const [i, row] of chosen.entries()) {
+        const bytes = await storage.get(originalKey(boardId, row.sha256));
+        if (bytes) await add(names[i] as string, bytes);
+      }
+    });
   });
 
   router.post('/boards/:id/images', async (ctx) => {
@@ -906,6 +986,30 @@ export function registerBoardRoutes(router: Router) {
     json(ctx.res, 200, response);
   });
 
+  // The ids in the body: as `ids=` in the URL, a selection past about 435
+  // pictures was refused with a 431 and the page showed none selected.
+  router.post('/boards/:id/images/by-ids', async (ctx) => {
+    const boardId = param(ctx, 'id');
+    await boardForViewing(requireAuth(ctx), boardId);
+    const body = (await readJsonBody(
+      ctx.req,
+    )) as Partial<BoardImagesByIdsRequest>;
+    const ids = body?.ids;
+    if (
+      !Array.isArray(ids) ||
+      ids.length > IDS_CAP ||
+      !ids.every((id) => typeof id === 'string' && UUID_RE.test(id))
+    ) {
+      return json(ctx.res, 400, {
+        reason: `ids must contain at most ${IDS_CAP} image UUIDs`,
+      });
+    }
+    const sort = parseSortOrDefault(
+      typeof body.sort === 'string' ? body.sort : null,
+    );
+    json(ctx.res, 200, await imagesByIds(ctx, boardId, sort, ids));
+  });
+
   router.get('/boards/:id/images', async (ctx) => {
     const userId = requireAuth(ctx);
     const boardId = param(ctx, 'id');
@@ -925,23 +1029,7 @@ export function registerBoardRoutes(router: Router) {
         const response: ListBoardImagesByIdsResponse = { images: [] };
         return json(ctx.res, 200, response);
       }
-      const build = await buildOf(boardId, sort);
-      sayOrder(ctx.res, build);
-      const { rows } = await pool.query(
-        'SELECT * FROM images WHERE board_id = $1 AND id = ANY($2::uuid[])',
-        [boardId, wanted],
-      );
-      const byId = new Map(rows.map((r) => [r.id, r]));
-      const images: BoardImageWithRank[] = wanted
-        .map((id) => byId.get(id))
-        .filter((r): r is NonNullable<typeof r> => !!r)
-        .map((r) => {
-          // Uploaded after this build: not on the map yet, so no rank.
-          const rank = rankOf(build.order, r.slot);
-          return { ...toBoardImage(r), rank: rank < 0 ? undefined : rank };
-        });
-      const response: ListBoardImagesByIdsResponse = { images };
-      return json(ctx.res, 200, response);
+      return json(ctx.res, 200, await imagesByIds(ctx, boardId, sort, wanted));
     }
 
     const from = Number(ctx.url.searchParams.get('from') ?? '0');
@@ -951,19 +1039,18 @@ export function registerBoardRoutes(router: Router) {
     );
     const build = await buildOf(boardId, sort);
     sayOrder(ctx.res, build);
-    const ranked = await imagesInRankOrder(build, from, count);
-    const ids = ranked.map((r) => r.imageId);
-    if (ids.length === 0) {
-      const response: ListBoardImagesResponse = { images: [] };
-      return json(ctx.res, 200, response);
-    }
-    const { rows } = await pool.query(
-      'SELECT * FROM images WHERE id = ANY($1::uuid[])',
-      [ids],
-    );
-    const byId = new Map(rows.map((r) => [r.id, r]));
-    const images = ranked
-      .map((r) => byId.get(r.imageId))
+    const slots = slotsInRankOrder(build, from, count);
+    const { rows } =
+      slots.length === 0
+        ? { rows: [] }
+        : await pool.query(
+            `SELECT ${BOARD_IMAGE_COLUMNS} FROM images
+             WHERE board_id = $1 AND slot = ANY($2::int[])`,
+            [boardId, slots],
+          );
+    const bySlot = new Map(rows.map((r) => [r.slot, r]));
+    const images = slots
+      .map((slot) => bySlot.get(slot))
       .filter((r): r is NonNullable<typeof r> => !!r)
       .map(toBoardImage);
     const response: ListBoardImagesResponse = { images };
@@ -1071,11 +1158,7 @@ export function registerBoardRoutes(router: Router) {
     if (!buf) return json(ctx.res, 404, { error: 'original missing' });
     // The type the bytes are; this said image/png for every original.
     const type = detectImageType(buf) ?? 'png';
-    ctx.res.writeHead(200, {
-      'Content-Type': `image/${type}`,
-      'Cache-Control': 'private, max-age=300',
-    });
-    ctx.res.end(Buffer.from(buf));
+    sendPicture(ctx, Buffer.from(buf), `image/${type}`);
   });
 
   // GET /images/:id/source: the phone or camera file intake made this
@@ -1144,11 +1227,7 @@ export function registerBoardRoutes(router: Router) {
     const buf = await previewOf(image);
     if (!buf) return json(ctx.res, 404, { error: 'no preview available' });
 
-    ctx.res.writeHead(200, {
-      'Content-Type': 'image/png',
-      'Cache-Control': 'private, max-age=300',
-    });
-    ctx.res.end(buf);
+    sendPicture(ctx, buf, pictureType(buf));
   });
 
   router.patch('/images/:id', async (ctx) => {
@@ -1160,25 +1239,18 @@ export function registerBoardRoutes(router: Router) {
         error: 'properties must be a valid property map',
       });
     }
-    const client = await pool.connect();
-    let properties: unknown;
-    try {
-      await client.query('BEGIN');
-      const updated = await client.query(
-        'UPDATE images SET properties = $1 WHERE id = $2 RETURNING properties',
+    // Saved unchanged, nothing on the map moves, and saying it did would
+    // throw away every order and coarse tile of the board.
+    await changeBoard(image.board_id, async (client) => {
+      const { rowCount } = await client.query(
+        `UPDATE images SET properties = $1
+         WHERE id = $2 AND properties IS DISTINCT FROM $1::jsonb`,
         [JSON.stringify(body.properties), image.id],
       );
-      properties = updated.rows[0].properties;
-      await client.query('COMMIT');
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
-    }
-    await boardChanged(image.board_id);
+      return (rowCount ?? 0) > 0;
+    });
     const response: UpdateImagePropertiesResponse = {
-      properties: properties as UpdateImagePropertiesResponse['properties'],
+      properties: body.properties,
     };
     json(ctx.res, 200, response);
   });
@@ -1233,7 +1305,8 @@ export function registerBoardRoutes(router: Router) {
           ? 'private, max-age=31536000, immutable'
           : 'no-store';
     ctx.res.writeHead(200, {
-      'Content-Type': 'image/png',
+      // Coarse tiles drawn before 2026-12-24 are PNG files.
+      'Content-Type': pictureType(result.png),
       'X-Cache': result.cache,
       'X-Order-Version': token,
       'Server-Timing': `rank;dur=${result.rankMs.toFixed(2)}, compose;dur=${result.composeMs.toFixed(2)}`,
@@ -1328,10 +1401,7 @@ export function registerBoardRoutes(router: Router) {
     if (job.state !== 'failed') {
       return json(ctx.res, 400, { error: 'job is not failed' });
     }
-    await pool.query(
-      `UPDATE jobs SET state = 'pending', attempts = 0, run_after = now(), last_error = NULL WHERE id = $1`,
-      [jobId],
-    );
+    await retryFailed(jobId);
     const response: RetryJobResponse = { ok: true };
     json(ctx.res, 200, response);
   });
@@ -1573,14 +1643,19 @@ export function registerBoardRoutes(router: Router) {
     }
     const image = ctx.url.searchParams.get('image') ?? '';
     if (anchored) {
-      const { rows } = await pool.query(
-        'SELECT 1 FROM images WHERE board_id = $1 AND id::text = $2',
-        [boardId, image],
-      );
-      if (rows.length === 0) {
+      // Compared as a uuid: as text it could not use the primary key, and
+      // read every image of the board (130 ms on a million).
+      const { rows } = UUID_RE.test(image)
+        ? await pool.query<{ id: string }>(
+            'SELECT id FROM images WHERE board_id = $1 AND id = $2',
+            [boardId, image],
+          )
+        : { rows: [] };
+      if (!rows[0]) {
         json(ctx.res, 400, { error: 'image is not on this board' });
         return null;
       }
+      return { boardId, image: rows[0].id };
     }
     return { boardId, image };
   }

@@ -16,7 +16,7 @@ import type { ImageRow } from '../access/index.ts';
 import { pool } from '../db/pool.ts';
 import { deletePrefix, storageFromEnv } from '../storage/index.ts';
 import { release, releaseFromGroup } from '../storage/quota.ts';
-import { originalKey, sourceKey } from './paths.ts';
+import { originalKey, pngPreviewKey, previewKey, sourceKey } from './paths.ts';
 
 type ImageToRemove = Pick<
   ImageRow,
@@ -38,6 +38,10 @@ export async function removeImage(image: ImageToRemove): Promise<void> {
       // storage.delete is force-delete on both adapters (fs.ts, s3.ts).
       await storage.delete(originalKey(image.board_id, image.sha256));
       await release(image.board_id, Number(image.bytes ?? 0));
+      // Its preview is the same picture. After the original, which a
+      // request in between would make it from again. Never in the quota.
+      await storage.delete(previewKey(image.board_id, image.sha256));
+      await storage.delete(pngPreviewKey(image.board_id, image.sha256));
     }
     if (
       image.source_sha256 &&

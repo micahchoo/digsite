@@ -151,7 +151,9 @@ export function createHttpServer(opts: HttpServerOptions = {}): Server {
     for (const [k, v] of Object.entries(corsHeaders)) res.setHeader(k, v);
 
     if (req.method === 'OPTIONS') {
-      res.writeHead(204);
+      // The web and the API are two origins, so without this a browser asks
+      // again before nearly every write. Two hours is Chrome's own cap.
+      res.writeHead(204, { 'Access-Control-Max-Age': '7200' });
       res.end();
       logRequest({
         requestId,

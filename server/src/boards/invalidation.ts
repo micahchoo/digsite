@@ -32,13 +32,14 @@ const RECONNECT_MS = 1_000;
 const CATCH_UP_MS = 2_000;
 
 export type Invalidation =
-  /** Ranks changed or went stale: every composed and coarse tile is wrong. */
-  | { kind: 'ranks'; boardId: string }
+  /** Ranks changed or went stale: every composed and coarse tile is wrong,
+   * of `sortIds`, or of every sort when absent. */
+  | { kind: 'ranks'; boardId: string; sortIds?: string[] }
   /** A ladder page was repainted: a resident copy of it is old pixels. */
   | { kind: 'page'; boardId: string; s: LadderSize; page: number }
   /** New coarse files are on disk: a resident copy of the old ones is wrong.
    * The writer installs the new ones itself, so it only publishes this. */
-  | { kind: 'materialised'; boardId: string };
+  | { kind: 'materialised'; boardId: string; sortIds?: string[] };
 
 /** A process's own marker (catchUp), never applied by anyone. */
 type Sync = { kind: 'sync'; id: string };
@@ -48,17 +49,19 @@ function apply(event: Invalidation): void {
     forgetPage(event.boardId, event.s, event.page);
     return;
   }
-  invalidateResidentSort(event.boardId);
-  if (event.kind === 'ranks') invalidateComposedTiles(event.boardId);
+  invalidateResidentSort(event.boardId, event.sortIds);
+  if (event.kind === 'ranks')
+    invalidateComposedTiles(event.boardId, event.sortIds);
 }
 
-/** Tells every other process. A failed publish is logged, never thrown: the
+/** Tells every other process, in one trip and in order. A failed publish is logged, never thrown: the
  * write it describes has already happened, and the caller must not undo it. */
-export async function publish(event: Invalidation): Promise<void> {
+export async function publish(...events: Invalidation[]): Promise<void> {
+  if (events.length === 0) return;
   try {
-    await pool.query('SELECT pg_notify($1, $2)', [
+    await pool.query('SELECT pg_notify($1, m) FROM unnest($2::text[]) AS m', [
       CHANNEL,
-      JSON.stringify({ origin: ORIGIN, event }),
+      events.map((event) => JSON.stringify({ origin: ORIGIN, event })),
     ]);
   } catch (error) {
     console.error('[invalidation] publish failed', error);

@@ -2,14 +2,13 @@ import type { ReactNode } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router';
 import { useSession } from './lib/auth.ts';
 import { Accounts } from './pages/Accounts.tsx';
-import { Board } from './pages/Board.tsx';
 import { Group } from './pages/Group.tsx';
 import { Groups } from './pages/Groups.tsx';
 import { Join } from './pages/Join.tsx';
 import { PublishedReport } from './pages/PublishedReport.tsx';
 import { Settings } from './pages/Settings.tsx';
 import { SignIn } from './pages/SignIn.tsx';
-import { Sheet } from './sheet/Sheet.tsx';
+import { Board, Sheet } from './pages/lazy-pages.ts';
 import { Shell } from './shell/Shell.tsx';
 
 function RequireAuth({ children }: { children: ReactNode }) {

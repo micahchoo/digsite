@@ -222,7 +222,7 @@ export function Tray({
                 {img.missing ? (
                   <span className="board-tray-thumb-missing">Missing</span>
                 ) : (
-                  <img src={api.originalUrl(img.id)} alt="" />
+                  <img src={api.previewUrl(img.id)} alt="" loading="lazy" />
                 )}
                 <button
                   type="button"

@@ -55,7 +55,14 @@ On the API's **Advanced** tab:
 
 ```nginx
 proxy_read_timeout 300s;
+gzip_types application/json;
+gzip_proxied any;
+gzip_min_length 1024;
 ```
+
+NPM compresses only HTML unless told more, and the API sends JSON as it
+is: without the three `gzip` lines a large sheet's scene travels at about
+five times its compressed size.
 
 Uploads need a body limit above NPM's default of 1 MB (at least `110m`,
 for `UPLOAD_BATCH_MAX_MB=100`). Add `client_max_body_size 110m;` here

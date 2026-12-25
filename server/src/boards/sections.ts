@@ -44,12 +44,24 @@ export async function sectionsFor({
   const key = `${boardId}:${sortId(sort)}`;
   const hit = memo.get(key);
   if (hit && hit.version === order.version) return hit.result;
-  const result = await computeSections(boardId, sort, order);
-  memo.delete(key);
-  memo.set(key, { version: order.version, result });
-  if (memo.size > MEMO_ENTRIES) memo.delete(memo.keys().next().value as string);
-  return result;
+  const walk = `${key}:${order.version}`;
+  const underWay = walking.get(walk);
+  if (underWay) return underWay;
+  const mine = computeSections(boardId, sort, order)
+    .then((result) => {
+      memo.delete(key);
+      memo.set(key, { version: order.version, result });
+      if (memo.size > MEMO_ENTRIES)
+        memo.delete(memo.keys().next().value as string);
+      return result;
+    })
+    .finally(() => walking.delete(walk));
+  walking.set(walk, mine);
+  return mine;
 }
+
+// Walks under way, so viewers of a board who arrive together share one.
+const walking = new Map<string, Promise<Sections>>();
 
 async function computeSections(
   boardId: string,

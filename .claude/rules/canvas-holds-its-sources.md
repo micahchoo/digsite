@@ -44,6 +44,15 @@ the cache off it levels off near 250 MB (`docs/measurements/canvas-c7.md`,
 roadmap C11). Upgrading past 0.1.x means calibrating
 `CANVAS_OVERHEAD_FACTOR` again: a 1.0.9 page costs about 1.6x as much.
 
+## A page that was only filled is copied by every draw from it
+
+Found 2026-12-24: 1000 `drawImage` calls from a 1024 px canvas that had
+seen only `fillRect` grew RSS by 4.2 GB; after a `putImageData` of ONE
+pixel, by 6 MB. A ladder page whose file is missing was exactly that, so
+the coarse tiles of a 15,000-image board without pages took 47 GB.
+`ladder.ts#blankPage` fills and puts the pixel; use it for any page canvas
+that may stay blank.
+
 ## What must stay true
 
 - A new canvas that is drawn into and reused says, in a comment, whether an

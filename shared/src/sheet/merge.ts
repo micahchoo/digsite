@@ -12,6 +12,14 @@ export type Versioned = {
   index?: string | null;
 };
 
+/** Whether `a` replaces `b`, the same element, in a merge. */
+export function wins(a: Versioned, b: Versioned): boolean {
+  return (
+    a.version > b.version ||
+    (a.version === b.version && a.versionNonce < b.versionNonce)
+  );
+}
+
 export function mergeByVersion<T extends Versioned>(
   stored: T[],
   incoming: T[],
@@ -25,11 +33,7 @@ export function mergeByVersion<T extends Versioned>(
       byId.set(i.id, i);
       continue;
     }
-    const incomingWins =
-      i.version > existing.version ||
-      (i.version === existing.version &&
-        i.versionNonce < existing.versionNonce);
-    if (incomingWins) byId.set(i.id, i);
+    if (wins(i, existing)) byId.set(i.id, i);
   }
 
   // Scene order is the fractional index, never the id: sorting by id once

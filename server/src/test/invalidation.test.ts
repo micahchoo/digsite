@@ -68,10 +68,19 @@ describe('invalidation across processes', () => {
     setComposedTile(
       url,
       boardId,
+      'name.asc',
       Buffer.from('tile'),
       composedGeneration(boardId),
       'v1',
     );
+    // Of another sort: this one stays.
+    await publishFromChild({
+      kind: 'ranks',
+      boardId,
+      sortIds: ['meaning.asc'],
+    });
+    await Bun.sleep(100);
+    expect(getComposedTile(url)).toBeDefined();
     await publishFromChild({ kind: 'ranks', boardId });
     expect(await until(() => getComposedTile(url) === undefined)).toBe(true);
   });

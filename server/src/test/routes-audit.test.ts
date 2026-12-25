@@ -317,6 +317,11 @@ const EXPECTATIONS: Record<string, Expectation> = {
     path: (fx) => `/boards/${fx.bPrivateId}/images/status`,
     outsider: 403,
   },
+  'POST /boards/:id/images/by-ids': {
+    method: 'POST',
+    path: (fx) => `/boards/${fx.bPrivateId}/images/by-ids`,
+    outsider: 403,
+  },
   'GET /boards/:id/images': {
     method: 'GET',
     path: (fx) => `/boards/${fx.bPrivateId}/images`,
@@ -560,6 +565,11 @@ const EXPECTATIONS: Record<string, Expectation> = {
   'GET /sheets/:id/reach': {
     method: 'GET',
     path: (fx) => `/sheets/${fx.sheetId}/reach`,
+    outsider: 403,
+  },
+  'GET /sheets/:id/surroundings': {
+    method: 'GET',
+    path: (fx) => `/sheets/${fx.sheetId}/surroundings`,
     outsider: 403,
   },
   'GET /sheets/:id/rows': {

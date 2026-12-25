@@ -13,14 +13,17 @@ export const COPY_MAX = 500;
 
 export type CopySkip = { id: string; reason: string };
 
-/** Every picture to copy, examined against the target board; the route
- * then stores them with intake's `store`, whose failures are the
- * server's and are thrown (a full quota included), as for uploads. */
-export async function examineCopies(
+/** Each picture to copy, examined against the target board, one at a time
+ * as intake's `storeAll` asks for it: 500 originals read before the first
+ * was stored could take the API's whole memory. So the second of two equal
+ * pictures finds the first already there, and is skipped like any other.
+ * What cannot be copied is added to `skipped`. */
+export async function* examineCopies(
   fromBoardId: string,
   toBoardId: string,
   imageIds: string[],
-): Promise<{ ready: Examined[]; skipped: CopySkip[] }> {
+  skipped: CopySkip[],
+): AsyncGenerator<Examined> {
   const { rows } = await pool.query(
     `SELECT id, name, sha256, properties, missing, source_sha256, source_format
      FROM images WHERE board_id = $1 AND id = ANY($2::uuid[])`,
@@ -28,8 +31,6 @@ export async function examineCopies(
   );
   const byId = new Map(rows.map((r) => [r.id as string, r]));
   const storage = storageFromEnv();
-  const ready: Examined[] = [];
-  const skipped: CopySkip[] = [];
   for (const id of imageIds) {
     const row = byId.get(id);
     if (!row) {
@@ -61,8 +62,7 @@ export async function examineCopies(
       },
       { skipDuplicates: true },
     );
-    if (examined.ok) ready.push(examined);
+    if (examined.ok) yield examined;
     else skipped.push({ id, reason: examined.reason });
   }
-  return { ready, skipped };
 }

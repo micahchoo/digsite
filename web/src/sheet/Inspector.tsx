@@ -787,7 +787,6 @@ function ImageInspector({
     <div data-testid="inspector" className="claim">
       <Detail
         image={image}
-        originalUrl={api.originalUrl(imageId)}
         saveState={saveState}
         onSetProperty={(key, value) =>
           void save({ ...image.properties, [key]: value })

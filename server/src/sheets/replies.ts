@@ -25,15 +25,28 @@ const toReply = (row: Row): ClaimReply => ({
 
 /** Every live reply on a sheet's claims, oldest first. */
 export async function repliesOn(sheetId: string): Promise<ClaimReply[]> {
-  const { rows } = await pool.query<Row>(
-    `SELECT r.id, r.element_id, r.user_id, u.name AS user_name, r.body, r.created_at
+  return (await repliesOnSheets([sheetId])).get(sheetId) ?? [];
+}
+
+/** The same for many sheets at once, by sheet. */
+export async function repliesOnSheets(
+  sheetIds: string[],
+): Promise<Map<string, ClaimReply[]>> {
+  const { rows } = await pool.query<Row & { sheet_id: string }>(
+    `SELECT r.sheet_id, r.id, r.element_id, r.user_id, u.name AS user_name, r.body, r.created_at
        FROM claim_replies r
        LEFT JOIN "user" u ON u.id = r.user_id
-      WHERE r.sheet_id = $1 AND r.deleted_at IS NULL
+      WHERE r.sheet_id = ANY($1::uuid[]) AND r.deleted_at IS NULL
       ORDER BY r.created_at, r.id`,
-    [sheetId],
+    [sheetIds],
   );
-  return rows.map(toReply);
+  const bySheet = new Map<string, ClaimReply[]>();
+  for (const row of rows) {
+    const list = bySheet.get(row.sheet_id) ?? [];
+    list.push(toReply(row));
+    bySheet.set(row.sheet_id, list);
+  }
+  return bySheet;
 }
 
 /** Adds a reply; the text is trimmed and must be 1..REPLY_MAX_CHARS. */

@@ -234,7 +234,7 @@ async function main() {
   const detailImageId = await page.evaluate(() => {
     const panel = document.querySelector('[data-testid="detail-panel"]');
     const img = panel?.querySelector('img');
-    return img?.getAttribute('src')?.match(/\/images\/([^/]+)\/original/)?.[1];
+    return img?.getAttribute('src')?.match(/\/images\/([^/]+)\/preview/)?.[1];
   });
   assert(detailImageId, 'could not read the detail panel image id');
   const patched = await page.request

@@ -13,10 +13,15 @@ import { type Canvas, createCanvas } from '@napi-rs/canvas';
 import { pool } from '../db/pool.ts';
 import { storageFromEnv } from '../storage/index.ts';
 import { Semaphore } from '../util/semaphore.ts';
-import { getResidentTile, loadResidentSortFromDisk } from './coarse-cache.ts';
+import {
+  getResidentTile,
+  loadResidentSortFromDisk,
+  residentGeneration,
+} from './coarse-cache.ts';
 import { getPage, withPage } from './ladder.ts';
 import { coarseTilesPrefix } from './paths.ts';
 import { buildOf, ensureRank, slotsForTile } from './ranks.ts';
+import { encodeTile } from './tile-encoding.ts';
 import {
   composedGeneration,
   getComposedTile,
@@ -157,7 +162,7 @@ async function composeTileInner(
       });
     }
 
-    return canvas.encodeSync('png');
+    return encodeTile(canvas);
   } finally {
     releaseTileCanvas(canvas);
   }
@@ -212,10 +217,12 @@ async function materialisedTile(
     return { png: resident.buf, cache: 'resident', version: resident.version };
   }
 
+  // Before the state is read, so no invalidation falls between.
+  const since = residentGeneration(boardId);
   const version = await materialisedVersion(boardId, sid);
   if (!version) return null;
 
-  if (await loadResidentSortFromDisk(boardId, sid, version)) {
+  if (await loadResidentSortFromDisk(boardId, sid, version, since)) {
     const loaded = getResidentTile(boardId, sid, z, x, y);
     if (loaded) {
       return { png: loaded.buf, cache: 'resident', version: loaded.version };
@@ -284,7 +291,7 @@ export async function tileFor(
   const composeMs = performance.now() - composeStart;
 
   const final = pendingSlots.size === 0;
-  if (final) setComposedTile(cacheKey, boardId, png, since, order.version);
+  if (final) setComposedTile(cacheKey, boardId, sid, png, since, order.version);
   return {
     png,
     cache: 'miss',

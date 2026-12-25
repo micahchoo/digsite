@@ -14,6 +14,7 @@
 // Before this, the rule lived in six effects on the board page, each
 // keeping it with a lint suppression. A seventh answer that forgot it
 // showed stale ranks silently.
+import { IDS_CAP } from '@digsite/shared/api';
 import { useEffect, useRef, useState } from 'react';
 import { buildOf as apiBuildOf } from '../lib/api.ts';
 import { orderVersionOf, subscribeOrderVersion } from '../lib/order-version.ts';
@@ -190,6 +191,107 @@ export function useRanked<T>(
   }, [view, key, delayMs]);
 
   return state.view === view ? state.answer : null;
+}
+
+type Ranked = { images: { id: string; rank?: number }[] };
+const NO_RANKS: ReadonlyMap<string, number> = new Map();
+
+/** Where given pictures are on the map, each asked for once per build. For
+ * a set that changes by one all the time (what others point at): asked as
+ * one question, every step asked again for all of it. */
+export class RankLookup {
+  /** null: asked, and this build has no place for it. */
+  private known = new Map<string, number | null>();
+  private wanted: readonly string[] = [];
+  private asking = '';
+  private cancel: () => void = () => {};
+  private readonly unwatch: () => void;
+
+  constructor(
+    private readonly view: RankedView,
+    private readonly ask: (ids: string[]) => Promise<Ranked>,
+    private readonly show: (ranks: ReadonlyMap<string, number>) => void,
+  ) {
+    this.unwatch = view.onMove(() => {
+      this.known = new Map();
+      this.drop();
+      this.show(NO_RANKS);
+      // After the view has asked its own answers again.
+      queueMicrotask(() => this.want(this.wanted));
+    });
+  }
+
+  want(ids: readonly string[]): void {
+    this.wanted = ids;
+    const unknown = ids.filter((id) => !this.known.has(id)).slice(0, IDS_CAP);
+    const asking = unknown.join(',');
+    if (asking === this.asking) return;
+    this.drop();
+    if (unknown.length === 0) return;
+    this.asking = asking;
+    this.cancel = this.view.answer(
+      () => this.ask(unknown),
+      (answer) => {
+        // An error leaves them unknown and asked: the next change of the
+        // set asks again.
+        if (!answer?.value) return;
+        const rankOf = new Map(answer.value.images.map((i) => [i.id, i.rank]));
+        for (const id of unknown) this.known.set(id, rankOf.get(id) ?? null);
+        const ranks = new Map<string, number>();
+        for (const [id, rank] of this.known)
+          if (rank !== null) ranks.set(id, rank);
+        this.show(ranks);
+        this.want(this.wanted);
+      },
+    );
+  }
+
+  stop(): void {
+    this.wanted = [];
+    this.drop();
+    this.unwatch();
+  }
+
+  private drop(): void {
+    this.cancel();
+    this.cancel = () => {};
+    this.asking = '';
+  }
+}
+
+/** `RankLookup` for a component. */
+export function useRanksOf(
+  view: RankedView | null,
+  ids: readonly string[],
+  ask: (ids: string[]) => Promise<Ranked>,
+): ReadonlyMap<string, number> {
+  const [held, setHeld] = useState({ view, ranks: NO_RANKS });
+  const askRef = useRef(ask);
+  askRef.current = ask;
+  const idsRef = useRef(ids);
+  idsRef.current = ids;
+  const lookup = useRef<RankLookup | null>(null);
+
+  useEffect(() => {
+    if (!view) return;
+    const mine = new RankLookup(
+      view,
+      (wanted) => askRef.current(wanted),
+      (ranks) => setHeld({ view, ranks }),
+    );
+    lookup.current = mine;
+    mine.want(idsRef.current);
+    return () => {
+      mine.stop();
+      lookup.current = null;
+    };
+  }, [view]);
+
+  const key = ids.join(',');
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `key` is the ids; the array is new on every render
+  useEffect(() => lookup.current?.want(idsRef.current), [key]);
+
+  return held.view === view ? held.ranks : NO_RANKS;
 }
 
 const identities = new WeakMap<object, number>();

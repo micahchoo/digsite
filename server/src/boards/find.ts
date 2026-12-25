@@ -22,6 +22,27 @@ export type ClaimFilter = {
 
 const RANKS_CAP = 10_000;
 
+// A claim filter starts from the board's claims, which are few, and not
+// from its images: asked once per image, "has any claim" took 1.4 s on a
+// million of them for a handful of matches (2026-12-24). $1 is the board.
+// A subquery, never a join: filter.ts names `properties` bare, and a join
+// would repeat an image with two claims.
+function claimedImages(
+  table: 'regions' | 'edges',
+  column: 'image_id' | 'src_image_id' | 'dst_image_id',
+  condition = 'true',
+): string {
+  return `SELECT c.${column} FROM ${table} c
+    JOIN sheets s ON s.id = c.sheet_id AND s.board_id = $1
+    WHERE ${condition}`;
+}
+
+/** The images at either end of the board's connections. */
+function connectedImages(condition?: string): string {
+  return `${claimedImages('edges', 'src_image_id', condition)}
+    UNION ${claimedImages('edges', 'dst_image_id', condition)}`;
+}
+
 /** A find term as a LIKE pattern that matches it literally, anywhere:
  * `%`, `_` and the escape character itself would otherwise be wildcards,
  * so a search for "_" matched every image. */
@@ -35,7 +56,7 @@ export const FIND_WINDOW_MAX = 20_000;
 export type FindResult = { ranks: number[]; imageIds: string[]; count: number };
 
 export async function findRanks(
-  { boardId, order }: Build,
+  build: Build,
   q: string | null,
   filter: FilterClause[],
   claims: ClaimFilter = {},
@@ -43,6 +64,7 @@ export async function findRanks(
    * the map dims what it shows, wherever it is (FIND_WINDOW_MAX wide). */
   window?: { from: number; to: number },
 ): Promise<FindResult> {
+  const { boardId, order } = build;
   const params: unknown[] = [boardId];
   const conditions: string[] = [];
 
@@ -56,7 +78,7 @@ export async function findRanks(
   }
 
   if (filter.length > 0) {
-    const built = await buildFilterSql(boardId, filter, params.length + 1);
+    const built = await buildFilterSql(build, filter, params.length + 1);
     conditions.push(`(${built.sql})`);
     params.push(...built.params);
   }
@@ -66,20 +88,20 @@ export async function findRanks(
     if (claims.label) {
       params.push(termsMeaning(claims.label, aliases.label));
       conditions.push(
-        `EXISTS (SELECT 1 FROM regions r WHERE r.image_id = i.id AND r.label = ANY($${params.length}::text[]))`,
+        `i.id IN (${claimedImages('regions', 'image_id', `c.label = ANY($${params.length}::text[])`)})`,
       );
     }
     if (claims.relation) {
       params.push(termsMeaning(claims.relation, aliases.relation));
       conditions.push(
-        `EXISTS (SELECT 1 FROM edges e WHERE (e.src_image_id = i.id OR e.dst_image_id = i.id) AND e.relation = ANY($${params.length}::text[]))`,
+        `i.id IN (${connectedImages(`c.relation = ANY($${params.length}::text[])`)})`,
       );
     }
   }
   if (claims.annotated) {
     conditions.push(
-      `(EXISTS (SELECT 1 FROM regions r WHERE r.image_id = i.id)
-        OR EXISTS (SELECT 1 FROM edges e WHERE e.src_image_id = i.id OR e.dst_image_id = i.id))`,
+      `i.id IN (${claimedImages('regions', 'image_id')}
+        UNION ${connectedImages()})`,
     );
   }
 

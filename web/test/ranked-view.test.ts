@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
-import { type Answer, RankedView } from '../src/board/ranked-view.ts';
+import {
+  type Answer,
+  RankLookup,
+  RankedView,
+} from '../src/board/ranked-view.ts';
 import {
   noteOrderVersion,
   resetOrderVersionsForTest,
@@ -203,6 +207,52 @@ describe('the ranked view', () => {
     noteOrderVersion('b', 'other.asc', 'X');
     await settle();
     expect(moves).toBe(0);
+    view.dispose();
+  });
+});
+
+describe('the rank lookup', () => {
+  test('asks only for pictures it does not know, and all again after a move', async () => {
+    const s = server();
+    const view = new RankedView('b', 's', s);
+    let build = 'A';
+    const asked: string[][] = [];
+    let shown: ReadonlyMap<string, number> = new Map();
+    const lookup = new RankLookup(
+      view,
+      async (ids) => {
+        asked.push(ids);
+        // 'new' was uploaded after the build: on the board, no rank.
+        const images = ids.map((id) =>
+          id === 'new' ? { id } : { id, rank: id.charCodeAt(0) },
+        );
+        return s.reply({ images }, build);
+      },
+      (ranks) => {
+        shown = ranks;
+      },
+    );
+    lookup.want(['a']);
+    await settle();
+    lookup.want(['a', 'b', 'new']);
+    await settle();
+    lookup.want(['a', 'new']);
+    lookup.want(['b']);
+    await settle();
+    expect(asked).toEqual([['a'], ['b', 'new']]);
+    expect([...shown]).toEqual([
+      ['a', 97],
+      ['b', 98],
+    ]);
+
+    lookup.want(['a', 'b']);
+    build = 'B';
+    noteOrderVersion('b', 's', 'B');
+    expect(shown.size).toBe(0);
+    await settle();
+    expect(asked.slice(2)).toEqual([['a', 'b']]);
+    expect(shown.size).toBe(2);
+    lookup.stop();
     view.dispose();
   });
 });

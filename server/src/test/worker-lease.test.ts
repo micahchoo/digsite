@@ -6,7 +6,8 @@ import { describe, expect, test } from 'bun:test';
 import { createCanvas } from '@napi-rs/canvas';
 import { uploadOne } from '../boards/upload.ts';
 import { pool } from '../db/pool.ts';
-import { drain } from '../worker/index.ts';
+import { drain, pollOnce } from '../worker/index.ts';
+import { putBack, retryFailed, schedule } from '../worker/schedule.ts';
 
 async function makeBoard(name: string): Promise<string> {
   const { rows } = await pool.query(
@@ -85,5 +86,89 @@ describe('worker leases', () => {
     expect(await job(jobId)).toEqual({ state: 'running', attempts: 0 });
     expect((await imageStatus(imageId)).status).toBe('pending');
     await pool.query('DELETE FROM jobs WHERE id = $1', [jobId]);
+  });
+});
+
+// A kind that coalesces allows one pending job per board. Two of one board
+// on their way back to the queue broke that index, and with it the one
+// statement that returns every dead worker's jobs: nothing ran again until
+// somebody edited the table (2026-12-24).
+describe('a job going back to the queue where its twin waits', () => {
+  const COALESCING = ['rank-rebuild', 'arrange', 'duplicate-sweep'] as const;
+  const strand = async (kind: string, boardId: string) =>
+    (
+      await pool.query(
+        `INSERT INTO jobs (kind, payload, state, lease_until)
+         VALUES ($1, $2, 'running', now() - interval '1 second') RETURNING id`,
+        [kind, JSON.stringify({ boardId })],
+      )
+    ).rows[0].id as number;
+  const of = async (boardId: string) =>
+    (
+      await pool.query(
+        `SELECT state FROM jobs WHERE payload->>'boardId' = $1`,
+        [boardId],
+      )
+    ).rows.map((r) => r.state);
+
+  for (const kind of COALESCING) {
+    test(`${kind}: joins it, and holds up nobody else's job`, async () => {
+      const boardId = await makeBoard(`twin-${kind}`);
+      await strand(kind, boardId);
+      await strand(kind, boardId);
+      await schedule(kind, { boardId });
+      const { imageId } = await stranded(0, '-1 second');
+      await pollOnce();
+      expect(await of(boardId)).toEqual(['pending']);
+      expect((await imageStatus(imageId)).status).toBe('ready');
+      await pool.query(`DELETE FROM jobs WHERE payload->>'boardId' = $1`, [
+        boardId,
+      ]);
+    });
+  }
+
+  test('a job that failed joins it too', async () => {
+    const boardId = await makeBoard('twin-fails');
+    const { rows } = await pool.query(
+      `INSERT INTO jobs (kind, payload, state, attempts)
+       VALUES ('arrange', $1, 'running', 0) RETURNING id`,
+      [JSON.stringify({ boardId })],
+    );
+    await schedule('arrange', { boardId });
+    await putBack(rows[0].id, 1, 1_000, 'a storage error');
+    expect(await of(boardId)).toEqual(['pending']);
+  });
+
+  test('without one it keeps its id and its spent attempts', async () => {
+    const boardId = await makeBoard('no-twin');
+    const id = await strand('arrange', boardId);
+    await putBack(id, 2, 60_000, 'a storage error');
+    const { rows } = await pool.query(
+      `SELECT id, state, attempts, last_error, run_after > now() AS later
+       FROM jobs WHERE id = $1`,
+      [id],
+    );
+    expect(rows).toEqual([
+      {
+        id,
+        state: 'pending',
+        attempts: 2,
+        last_error: 'a storage error',
+        later: true,
+      },
+    ]);
+    await pool.query('DELETE FROM jobs WHERE id = $1', [id]);
+  });
+
+  test('a failed job tried again by hand joins it', async () => {
+    const boardId = await makeBoard('twin-retry');
+    const { rows } = await pool.query(
+      `INSERT INTO jobs (kind, payload, state, attempts)
+       VALUES ('arrange', $1, 'failed', 4) RETURNING id`,
+      [JSON.stringify({ boardId })],
+    );
+    await schedule('arrange', { boardId });
+    await retryFailed(rows[0].id);
+    expect(await of(boardId)).toEqual(['pending']);
   });
 });

@@ -1080,6 +1080,18 @@ const httpServer = createServer(async (req, res) => {
           (id) => (SHEET_BOARD[id] ?? 'b1') === b.id,
         ).length,
         lastActivity: lastActivityForBoard(b.id),
+        ...(url.searchParams.get('previews') === '1'
+          ? {
+              previewImageIds: rankedImages(b.id, {
+                key: 'uploaded_at',
+                dir: 'desc',
+              })
+                .slice(0, 6)
+                .filter((i) => i.status === 'ready' && !i.missing)
+                .slice(0, 3)
+                .map((i) => i.id),
+            }
+          : {}),
       })),
     );
   }
@@ -1282,6 +1294,27 @@ const httpServer = createServer(async (req, res) => {
     });
   }
 
+  const byIds = url.pathname.match(/^\/boards\/([^/]+)\/images\/by-ids$/);
+  if (byIds && req.method === 'POST') {
+    const u = sessionUser(req.headers.cookie);
+    if (!u) return json(401, { reason: 'sign in required' });
+    const boardId = byIds[1] ?? '';
+    const denied = boardForViewing(u, boardId);
+    if (denied) return json(403, denied);
+    const body = await readJson<{ sort?: string; ids?: string[] }>();
+    const sort = parseSortId(body.sort ?? '') ?? {
+      key: 'uploaded_at' as const,
+      dir: 'desc' as const,
+    };
+    const rankByImageId = new Map(
+      rankedImages(boardId, sort).map((img, i) => [img.id, i]),
+    );
+    const found = (body.ids ?? [])
+      .map((id) => images.find((i) => i.id === id && i.boardId === boardId))
+      .filter((i): i is Img => !!i)
+      .map((img) => ({ ...img, rank: rankByImageId.get(img.id) }));
+    return json(200, { images: found });
+  }
   const boardImages = url.pathname.match(/^\/boards\/([^/]+)\/images$/);
   if (boardImages && req.method === 'GET') {
     const u = sessionUser(req.headers.cookie);
@@ -2240,6 +2273,10 @@ const httpServer = createServer(async (req, res) => {
       reply.deleted = true;
       return json(200, { ok: true });
     }
+  }
+  if (/^\/sheets\/[^/]+\/surroundings$/.test(url.pathname)) {
+    const id = url.pathname.split('/')[2] ?? '';
+    return json(200, { foreign: foreignFor(id), reach: reachFor(id) });
   }
   if (/^\/sheets\/[^/]+\/reach$/.test(url.pathname)) {
     return json(200, reachFor(url.pathname.split('/')[2] ?? ''));

@@ -6,6 +6,7 @@ import type { ClaimReply } from '@digsite/shared/api';
 import { useCallback, useEffect, useState } from 'react';
 import { Icon } from '../components/Icon.tsx';
 import { api } from '../lib/api.ts';
+import { whileVisible } from '../lib/polling.ts';
 import { ago } from '../lib/when.ts';
 
 const POLL_MS = 5000;
@@ -37,8 +38,7 @@ export function Discussion({ sheetId, elementId, userId }: Props) {
   useEffect(() => {
     setReplies(null);
     void load();
-    const timer = window.setInterval(() => void load(), POLL_MS);
-    return () => window.clearInterval(timer);
+    return whileVisible(() => void load(), POLL_MS);
   }, [load]);
 
   async function send() {

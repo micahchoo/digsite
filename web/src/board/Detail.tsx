@@ -25,7 +25,6 @@ type SaveState = 'idle' | 'saving' | 'saved' | 'error';
 
 interface Props {
   image: GetImageResponse;
-  originalUrl: string;
   saveState: SaveState;
   onSetProperty: (key: string, value: PropertyValue) => void;
   onRemoveProperty: (key: string) => void;
@@ -37,7 +36,6 @@ interface Props {
 
 export function Detail({
   image,
-  originalUrl,
   saveState,
   onSetProperty,
   onRemoveProperty,
@@ -80,7 +78,9 @@ export function Detail({
           </div>
         ) : (
           <img
-            src={originalUrl}
+            // The preview the tray or the sheet already holds; the original
+            // is megabytes, for a picture this small.
+            src={api.previewUrl(image.id)}
             alt={image.name}
             className="board-detail-thumb"
           />

@@ -15,9 +15,16 @@ describe('composed-tile cache generations', () => {
     const url = `/boards/${boardId}/tiles/name.asc/0/0/0.png`;
     const since = composedGeneration(boardId); // compose starts: old order
     invalidateComposedTiles(boardId); // a rebuild lands meanwhile
-    expect(setComposedTile(url, boardId, Buffer.from('old'), since, 'v1')).toBe(
-      false,
-    );
+    expect(
+      setComposedTile(
+        url,
+        boardId,
+        'name.asc',
+        Buffer.from('old'),
+        since,
+        'v1',
+      ),
+    ).toBe(false);
     expect(getComposedTile(url)).toBeUndefined();
   });
 
@@ -26,9 +33,16 @@ describe('composed-tile cache generations', () => {
     const url = `/boards/${boardId}/tiles/name.asc/0/0/1.png`;
     const since = composedGeneration(boardId);
     invalidateAllComposedTiles();
-    expect(setComposedTile(url, boardId, Buffer.from('old'), since, 'v1')).toBe(
-      false,
-    );
+    expect(
+      setComposedTile(
+        url,
+        boardId,
+        'name.asc',
+        Buffer.from('old'),
+        since,
+        'v1',
+      ),
+    ).toBe(false);
   });
 
   test('another board moving on does not block this one', () => {
@@ -36,9 +50,16 @@ describe('composed-tile cache generations', () => {
     const url = `/boards/${boardId}/tiles/name.asc/0/0/2.png`;
     const since = composedGeneration(boardId);
     invalidateComposedTiles(crypto.randomUUID());
-    expect(setComposedTile(url, boardId, Buffer.from('new'), since, 'v2')).toBe(
-      true,
-    );
+    expect(
+      setComposedTile(
+        url,
+        boardId,
+        'name.asc',
+        Buffer.from('new'),
+        since,
+        'v2',
+      ),
+    ).toBe(true);
     const hit = getComposedTile(url);
     expect([hit?.buf.toString(), hit?.version]).toEqual(['new', 'v2']);
   });

@@ -14,10 +14,12 @@
 //             picture it shows has loaded, folded with any scene that came
 //             meanwhile, then applied. The signature is taken again after,
 //             so a publish that only echoes it sends nothing.
+//   catchUp — on every join (room-link.ts): what the room missed.
 //
 // See ../../.claude/rules/foreign-never-in-scene.md: a foreign claim has no
 // element in the scene, so there is no foreign clause here. If one seems
 // needed, a foreign claim reached the scene, which is the bug to find.
+import { type Versioned, wins } from '@digsite/shared/sheet/merge';
 import type { SceneElement, ScenePatch } from './canvas/types.ts';
 import { RemoteSceneBuffer } from './remote-scenes.ts';
 import { reconcileLocalChange } from './scene-diff.ts';
@@ -101,6 +103,26 @@ export function createSceneSync(deps: SyncDeps) {
     return next;
   }
 
+  /** Hands the room everything held here, whatever was sent before. */
+  function sendAll() {
+    if (stopped) return;
+    const mine = (deps.scene()?.elements() ?? []).filter(isSyncable);
+    lastSent = signature(mine);
+    deps.send(mine);
+  }
+
+  /** Back in the room, whose scene is `room`: sends ours if the room lacks
+   * any of it. What was sent while the connection was down, or dying,
+   * reached nobody. Before `receive`, so it does not wait for pictures. */
+  function catchUp(room: unknown[]) {
+    const theirs = new Map((room as Versioned[]).map((e) => [e.id, e]));
+    const ahead = (deps.scene()?.elements() ?? []).some((mine) => {
+      const their = theirs.get(mine.id);
+      return isSyncable(mine) && (!their || wins(mine, their));
+    });
+    if (ahead) sendAll();
+  }
+
   function picturesToLoad(elements: unknown[]): string[] {
     const ids = new Set<string>();
     for (const el of elements as {
@@ -171,7 +193,7 @@ export function createSceneSync(deps: SyncDeps) {
     cancelSend?.();
   }
 
-  return { publish, receive, stop };
+  return { publish, receive, catchUp, sendAll, stop };
 }
 
 export type SceneSync = ReturnType<typeof createSceneSync>;

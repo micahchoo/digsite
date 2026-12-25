@@ -27,73 +27,25 @@ import { Icon } from '../components/Icon.tsx';
 
 const ROLES: Role[] = ['owner', 'admin', 'member'];
 
+const NO_IMAGE_IDS: string[] = [];
+
 function BoardImagePreview({
   boardId,
   imageCount,
+  imageIds,
 }: {
   boardId: string;
   imageCount: number;
+  imageIds: string[];
 }) {
-  const host = useRef<HTMLSpanElement>(null);
-  const [imageIds, setImageIds] = useState<string[]>([]);
   const [unavailableIds, setUnavailableIds] = useState<Set<string>>(
     () => new Set(),
   );
-  const [loaded, setLoaded] = useState(false);
-  const [unavailable, setUnavailable] = useState(false);
   const visibleImageIds = imageIds.filter((id) => !unavailableIds.has(id));
-
-  useEffect(() => {
-    if (imageCount === 0) return;
-    const node = host.current;
-    if (!node) return;
-    let cancelled = false;
-    const load = () => {
-      void api
-        .listBoardImages(boardId, 'uploaded_at.desc', 0, 6)
-        .then(({ images }) => {
-          if (cancelled) return;
-          setImageIds(
-            images
-              .filter((image) => !image.missing && image.status === 'ready')
-              .slice(0, 3)
-              .map((image) => image.id),
-          );
-        })
-        .catch(() => {
-          if (!cancelled) setUnavailable(true);
-        })
-        .finally(() => {
-          if (!cancelled) setLoaded(true);
-        });
-    };
-
-    if (!('IntersectionObserver' in window)) {
-      load();
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (!entries.some((entry) => entry.isIntersecting)) return;
-        observer.disconnect();
-        load();
-      },
-      { rootMargin: '240px' },
-    );
-    observer.observe(node);
-    return () => {
-      cancelled = true;
-      observer.disconnect();
-    };
-  }, [boardId, imageCount]);
 
   return (
     <span
       className="group-board-preview"
-      ref={host}
       aria-hidden="true"
       data-testid={`board-preview-${boardId}`}
     >
@@ -117,11 +69,9 @@ function BoardImagePreview({
         <span className="group-board-preview-empty">
           {imageCount === 0
             ? 'No images yet'
-            : unavailable || unavailableIds.size > 0
+            : unavailableIds.size > 0
               ? 'Image previews unavailable'
-              : loaded
-                ? 'No image previews available'
-                : 'Loading image previews'}
+              : 'No image previews available'}
         </span>
       )}
     </span>
@@ -173,18 +123,20 @@ export function Group() {
   // list (recent sheets, invitations) fails, or the page reads as broken
   // while creation actually succeeded.
   const refresh = useCallback(async () => {
+    // Asked with the lists, shown after them. `allSettled` here, so one
+    // that fails first is not an unhandled rejection.
+    const optional = Promise.allSettled([
+      api.getGroup(groupId),
+      api.listPendingInvitations(groupId),
+    ]);
     const [b, m, s] = await Promise.allSettled([
-      api.listBoards(groupId),
+      api.listBoardsWithPreviews(groupId),
       api.listMembers(groupId),
       api.listRecentSheets(groupId),
     ]);
     if (b.status === 'fulfilled') setBoards(b.value);
     if (m.status === 'fulfilled') setMembers(m.value);
     setRecentSheets(s.status === 'fulfilled' ? s.value : []);
-    // Optional: a server without the route shows no storage line.
-    setStorage(
-      (await api.getGroup(groupId).catch(() => null))?.storage ?? null,
-    );
     const failed = [b, m].find((r) => r.status === 'rejected');
     setError(
       failed?.status === 'rejected'
@@ -196,10 +148,16 @@ export function Group() {
     setPageError(
       b.status === 'rejected' ? fromCaught(b.reason, 'group') : null,
     );
-    try {
-      setPending(await api.listPendingInvitations(groupId));
+    const [group, invitations] = await optional;
+    // Optional: a server without the route shows no storage line.
+    setStorage(
+      group.status === 'fulfilled' ? (group.value.storage ?? null) : null,
+    );
+    if (invitations.status === 'fulfilled') {
+      setPending(invitations.value);
       setPendingError(null);
-    } catch (err) {
+    } else {
+      const err = invitations.reason;
       setPending([]);
       setPendingError(err instanceof ApiError ? err.reason : String(err));
     }
@@ -373,6 +331,7 @@ export function Group() {
                       <BoardImagePreview
                         boardId={b.id}
                         imageCount={b.imageCount}
+                        imageIds={b.previewImageIds ?? NO_IMAGE_IDS}
                       />
                       <span className="group-board-details">
                         <span className="group-board-copy">

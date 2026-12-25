@@ -31,14 +31,14 @@ import type { EdgeRow, RegionRow } from '@digsite/shared/sheet/claims';
 import { aliasesOf } from '../boards/vocabulary.ts';
 import { pool } from '../db/pool.ts';
 import { boardWeb, neighbourhoodFrom } from '../sheets/neighbourhood.ts';
-import { repliesOn } from '../sheets/replies.ts';
+import { repliesOnSheets } from '../sheets/replies.ts';
 import {
   type EdgeDbRow,
   type RegionDbRow,
   toEdgeRow,
   toRegionRow,
 } from '../sheets/rows.ts';
-import { getSnapshotElements } from '../sheets/snapshot.ts';
+import { getSnapshotsElements } from '../sheets/snapshot.ts';
 
 export type GatherInput = {
   scope: ReportScope;
@@ -77,10 +77,11 @@ async function sheetsOf(scope: ReportScope, boardId: string) {
       ORDER BY s.created_at, s.id`,
     [one ? scope.sheetId : boardId],
   );
+  const scenes = await getSnapshotsElements(rows.map((r) => r.id));
   const out: SheetRead[] = [];
   for (const r of rows) {
     const elements = new Map<string, SnapshotElement>();
-    for (const el of (await getSnapshotElements(r.id)) as SnapshotElement[])
+    for (const el of (scenes.get(r.id) ?? []) as SnapshotElement[])
       if (el && typeof el.id === 'string') elements.set(el.id, el);
     out.push({
       id: r.id,
@@ -314,8 +315,8 @@ export async function gatherReport(input: GatherInput): Promise<ReportData> {
   const missing = new Set(images.filter((i) => i.missing).map((i) => i.id));
 
   const replies = new Map<string, ReportClaim['replies']>();
-  for (const sheetId of sheetIds)
-    for (const r of await repliesOn(sheetId)) {
+  for (const [sheetId, said] of await repliesOnSheets(sheetIds))
+    for (const r of said) {
       const key = claimId(sheetId, r.elementId);
       const list = replies.get(key) ?? [];
       list.push({ name: r.by.name, at: r.at, text: r.text });

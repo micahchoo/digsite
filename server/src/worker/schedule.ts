@@ -13,6 +13,7 @@
 // ON CONFLICT can only use it with the predicate written out literally,
 // so the kind goes into the SQL, always from this table and never from
 // input.
+import type { ClientBase, Pool } from 'pg';
 import { pool } from '../db/pool.ts';
 
 type KindRule = { coalesce: null } | { coalesce: { settle: string } };
@@ -37,14 +38,17 @@ export type JobKind = keyof typeof KINDS;
  * and never move one that is. A kind that does not coalesce ignores it. */
 export type ScheduleMode = 'settle' | 'soon';
 
+/** `db`: a transaction's client, when the job must exist exactly if the
+ * rows it is about do. */
 export async function schedule(
   kind: JobKind,
   payload: Record<string, unknown>,
   mode: ScheduleMode = 'settle',
+  db: Pool | ClientBase = pool,
 ): Promise<void> {
   const rule: KindRule = KINDS[kind];
   if (!rule.coalesce) {
-    await pool.query('INSERT INTO jobs (kind, payload) VALUES ($1, $2)', [
+    await db.query('INSERT INTO jobs (kind, payload) VALUES ($1, $2)', [
       kind,
       JSON.stringify(payload),
     ]);
@@ -58,13 +62,79 @@ export async function schedule(
     mode === 'settle'
       ? `DO UPDATE SET run_after = now() + interval '${wait}'`
       : 'DO NOTHING';
-  await pool.query(
+  await db.query(
     `INSERT INTO jobs (kind, payload, run_after)
      VALUES ($1, $2, now() + ${mode === 'settle' ? `interval '${wait}'` : "interval '0'"})
      ON CONFLICT ((payload->>'boardId'))
        WHERE kind = '${kind}' AND state = 'pending'
        ${onConflict}`,
     [kind, JSON.stringify(payload)],
+  );
+}
+
+// Going back to the queue. A coalescing kind allows one pending job per
+// board, and a newer one may be waiting, so a returning job is taken out
+// and put in again, and not put in where its twin waits: the twin will do
+// the same work. As an UPDATE to `pending` it broke the index, and one such
+// job stopped the return of every other (worker/index.ts).
+
+/** Returns the jobs whose worker died, one attempt spent, `failed` at
+ * `maxAttempts`. Answers what became of each that went back. */
+export async function putBackAbandoned(
+  maxAttempts: number,
+  reason: string,
+): Promise<
+  { kind: string; payload: Record<string, unknown>; state: string }[]
+> {
+  const { rows } = await pool.query(
+    `WITH taken AS (
+       DELETE FROM jobs WHERE state = 'running' AND lease_until < now()
+       RETURNING *
+     )
+     INSERT INTO jobs
+       (id, kind, payload, state, attempts, run_after, created_at, last_error)
+     SELECT id, kind, payload,
+       CASE WHEN attempts + 1 >= $1 THEN 'failed' ELSE 'pending' END,
+       attempts + 1, now(), created_at, $2
+     FROM taken
+     ON CONFLICT DO NOTHING
+     RETURNING kind, payload, state`,
+    [maxAttempts, reason],
+  );
+  return rows;
+}
+
+/** Returns a job that failed, to be tried again after `delayMs`. */
+export async function putBack(
+  id: number,
+  attempts: number,
+  delayMs: number,
+  reason: string,
+): Promise<void> {
+  await pool.query(
+    `WITH taken AS (
+       DELETE FROM jobs WHERE id = $1 AND state = 'running' RETURNING *
+     )
+     INSERT INTO jobs
+       (id, kind, payload, state, attempts, run_after, created_at, last_error)
+     SELECT id, kind, payload, 'pending', $2::int,
+       now() + ($3 || ' milliseconds')::interval, created_at, $4
+     FROM taken
+     ON CONFLICT DO NOTHING`,
+    [id, attempts, String(delayMs), reason],
+  );
+}
+
+/** Starts a job that failed for good over, on somebody's word. */
+export async function retryFailed(id: number): Promise<void> {
+  await pool.query(
+    `WITH taken AS (
+       DELETE FROM jobs WHERE id = $1 AND state = 'failed' RETURNING *
+     )
+     INSERT INTO jobs (id, kind, payload, created_at)
+     SELECT id, kind, payload, created_at FROM taken
+     ON CONFLICT DO NOTHING`,
+    [id],
   );
 }
 

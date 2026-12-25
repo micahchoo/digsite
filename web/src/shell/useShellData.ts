@@ -18,6 +18,7 @@ import type { BoardSummary, GroupThreadSummary } from '@digsite/shared/api';
 import { useEffect, useMemo, useState } from 'react';
 import { useLocation } from 'react-router';
 import { api } from '../lib/api.ts';
+import { sharedRead } from '../lib/shared-read.ts';
 import { notifySheetsChanged, onSheetsChanged } from '../lib/sheetEvents.ts';
 
 export type RouteKind = 'other' | 'groups' | 'group' | 'board' | 'sheet';
@@ -108,7 +109,9 @@ export function useShellData(): ShellData {
       if (bm) {
         const boardId = bm[1] ?? '';
         try {
-          const b = await api.getBoard(boardId);
+          const b = await sharedRead(`board ${boardId}`, () =>
+            api.getBoard(boardId),
+          );
           if (cancelled) return;
           setResolved({
             groupId: b.groupId,
@@ -133,14 +136,21 @@ export function useShellData(): ShellData {
       if (sm) {
         const sheetId = sm[1] ?? '';
         try {
-          const s = await api.getSheet(sheetId);
+          const s = await sharedRead(`sheet ${sheetId}`, () =>
+            api.getSheet(sheetId),
+          );
           if (cancelled) return;
           setResolved((prev) => ({
             ...prev,
             boardId: s.boardId,
             sheetId,
             sheetName: s.name,
+            ...(s.groupId && s.boardName
+              ? { groupId: s.groupId, boardName: s.boardName }
+              : {}),
           }));
+          if (s.groupId && s.boardName) return;
+          // A server from before the sheet named its board.
           const b = await api.getBoard(s.boardId);
           if (cancelled) return;
           setResolved((prev) => ({
@@ -207,7 +217,12 @@ export function useShellData(): ShellData {
     }
     async function run() {
       try {
-        const list = groupId ? await api.listBoards(groupId) : [];
+        // Both asked at once; the boards are shown as soon as they are in.
+        const boardsAsked = groupId ? api.listBoards(groupId) : [];
+        const sheetsAsked = groupId ? api.listGroupThreadNames(groupId) : [];
+        // Read below; if the boards fail first, its own failure is not news.
+        Promise.resolve(sheetsAsked).catch(() => {});
+        const list = await boardsAsked;
         if (cancelled) return;
         // docs/ux/audit.md #14: the board list mixed real content with
         // undifferentiated test boards, unsorted — most-recently-active
@@ -217,7 +232,7 @@ export function useShellData(): ShellData {
           (b.lastActivity ?? '').localeCompare(a.lastActivity ?? ''),
         );
         setBoards(sorted);
-        const allSheets = groupId ? await api.listGroupThreads(groupId) : [];
+        const allSheets = await sheetsAsked;
         if (cancelled) return;
         const grouped: Record<string, GroupThreadSummary[]> = {};
         for (const b of sorted) grouped[b.id] = [];

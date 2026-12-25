@@ -159,3 +159,45 @@ describe('receive', () => {
     expect(h.landed).toEqual([0]);
   });
 });
+
+describe('catchUp', () => {
+  test('back in the room, sends what the room has not got, at once', () => {
+    const h = harness();
+    h.scene.applyRemote([picture('a', 3), picture('b')]);
+    h.sync.catchUp([picture('a', 2), picture('b')]);
+    expect(h.sent.map((s) => s.map((e) => e.id))).toEqual([['a', 'b']]);
+  });
+
+  test('a delete made while away is sent too', () => {
+    const h = harness();
+    h.scene.applyRemote([{ ...picture('a', 2), isDeleted: true }]);
+    h.sync.catchUp([picture('a', 1)]);
+    expect(h.sent[0]?.[0]?.isDeleted).toBe(true);
+  });
+
+  test('an equal version is settled as the merge settles it', () => {
+    const h = harness();
+    h.scene.applyRemote([{ ...picture('a', 2), versionNonce: 5 }]);
+    h.sync.catchUp([{ ...picture('a', 2), versionNonce: 9 }]);
+    expect(h.sent).toHaveLength(1);
+    h.sync.catchUp([{ ...picture('a', 2), versionNonce: 1 }]);
+    expect(h.sent).toHaveLength(1);
+  });
+
+  test('nothing is sent when the room is level or ahead', () => {
+    const h = harness();
+    h.scene.applyRemote([picture('a', 2)]);
+    h.sync.catchUp([picture('a', 2), picture('b')]);
+    h.sync.catchUp([picture('a', 7)]);
+    expect(h.sent).toHaveLength(0);
+  });
+
+  test('an edit dropped by the rate limit is sent again whole', () => {
+    const h = harness();
+    h.scene.applyRemote([picture('a')]);
+    h.sync.publish(h.scene.elements().map((e) => ({ ...e, version: 2 })));
+    h.tick(EMIT_DEBOUNCE_MS);
+    h.sync.sendAll();
+    expect(h.sent).toHaveLength(2);
+  });
+});

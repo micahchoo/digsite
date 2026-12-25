@@ -28,6 +28,11 @@ a `Record<JobKind, …>`, so a new kind without a runner does not compile.
   in the comment beside it in `KINDS`. ON CONFLICT needs the predicate
   written literally, so the kind is interpolated, and only ever from
   `KINDS`.
+- **A job goes back to the queue through `schedule.ts` too** (`putBack`,
+  `putBackAbandoned`, `retryFailed`), never as `SET state = 'pending'`. Its
+  twin may be waiting, and the UPDATE then broke the index; in the one
+  statement that returns dead workers' jobs that stopped every job on the
+  server for good (reproduced 2026-12-25).
 
-Verify with `cd server && bun test schedule arrange-on-read` and
+Verify with `cd server && bun test schedule arrange-on-read worker-lease` and
 `bun run lint:seams` at the root.

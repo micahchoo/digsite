@@ -1,7 +1,7 @@
 // One upload (CONTEXT.md "Image", "Slot"): the request does the cheap,
 // synchronous part only — sha256, store the raw original, assign the next
-// slot and insert a `pending` row in one transaction, then says the board
-// changed (change.ts) and enqueues the `ladder` job. See docs/phases/1-map.md
+// slot, insert a `pending` row and enqueue its `ladder` job in one
+// transaction, then says the board changed (change.ts). See docs/phases/1-map.md
 // "Upload as a worker": decoding, the 4096-px cap, and painting the ladder
 // all moved to worker/jobs.ts#runLadderJob. Both the multipart route
 // (boards/routes.ts) and the tus `onUploadFinish` hook (boards/tus.ts) call
@@ -24,7 +24,21 @@ export type UploadedImage = { id: string; slot: number; status: 'pending' };
 /** A camera file kept beside its JPEG (intake.ts). */
 export type Source = { bytes: Uint8Array; format: string };
 
+/** Adds the picture and says the board changed. */
 export async function uploadOne(
+  ...args: Parameters<typeof addImage>
+): Promise<UploadedImage> {
+  const image = await addImage(...args);
+  await boardChanged(args[0]);
+  return image;
+}
+
+/** Adds the picture and leaves boardChanged to the caller, for a batch
+ * that says it once: each call drops the board's tiles in every process
+ * and makes the next reader rebuild its order. A caller that dies before
+ * saying so loses nothing for long: the ladder job queued here says it
+ * again when it paints. */
+export async function addImage(
   boardId: string,
   userId: string,
   filename: string,
@@ -91,6 +105,9 @@ export async function uploadOne(
       ],
     );
     imageId = insRes.rows[0].id;
+    // With the row, never after it: nothing looks for a pending picture
+    // that has no job, so a crash in between left it pending for good.
+    await schedule('ladder', { boardId, imageId }, 'settle', client);
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK');
@@ -98,11 +115,6 @@ export async function uploadOne(
   } finally {
     client.release();
   }
-
-  // After the commit: a build made in between lacks this row, and is
-  // still one whole build under its own token.
-  await boardChanged(boardId);
-  await schedule('ladder', { boardId, imageId });
 
   return { id: imageId, slot, status: 'pending' };
 }

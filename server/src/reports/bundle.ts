@@ -10,7 +10,8 @@
 import { type ReportData, reportFiles } from '@digsite/shared';
 import { scopeSentence } from '@digsite/shared/report/document';
 import { originalKey } from '../boards/paths.ts';
-import { ZipWriter, uniqueNames } from '../boards/zip.ts';
+import type { AddEntry } from '../boards/send-zip.ts';
+import { uniqueNames } from '../boards/zip.ts';
 import { storageFromEnv } from '../storage/index.ts';
 
 const sha256 = (bytes: Uint8Array) =>
@@ -21,13 +22,12 @@ const text = (s: string) => new TextEncoder().encode(s);
 export async function writeBundle(
   data: ReportData,
   boardId: string,
-  write: (chunk: Uint8Array) => void,
+  addEntry: AddEntry,
 ): Promise<void> {
-  const zip = new ZipWriter(write);
   const sums: string[] = [];
-  const add = (name: string, bytes: Uint8Array) => {
-    zip.add(name, bytes);
-    sums.push(`${sha256(bytes)}  ${name}`);
+  const add = async (name: string, bytes: Uint8Array, sum = sha256(bytes)) => {
+    sums.push(`${sum}  ${name}`);
+    await addEntry(name, bytes);
   };
 
   const storage = storageFromEnv();
@@ -37,7 +37,8 @@ export async function writeBundle(
     .filter((img) => img.missing)
     .map((img) => `${img.name} (removed from the board)`);
   const differ: string[] = [];
-  const pictures: [string, Uint8Array][] = [];
+  // Pictures first, each let go once sent: held until the README was
+  // written, a report's originals were all in memory at once.
   for (const [i, img] of shown.entries()) {
     const bytes = await storage.get(originalKey(boardId, img.sha256));
     if (!bytes) {
@@ -47,7 +48,7 @@ export async function writeBundle(
     const got = sha256(bytes);
     if (got !== img.sha256)
       differ.push(`${img.name}: cited ${img.sha256}, stored ${got}`);
-    pictures.push([`pictures/${names[i]}`, bytes]);
+    await add(`pictures/${names[i]}`, bytes, got);
   }
 
   const files = reportFiles(data);
@@ -80,9 +81,7 @@ export async function writeBundle(
     '',
   ].join('\n');
 
-  add('README.txt', text(readme));
-  for (const [name, body] of Object.entries(files)) add(name, text(body));
-  for (const [name, bytes] of pictures) add(name, bytes);
-  zip.add('SHA256SUMS', text(`${sums.join('\n')}\n`));
-  zip.finish();
+  await add('README.txt', text(readme));
+  for (const [name, body] of Object.entries(files)) await add(name, text(body));
+  await addEntry('SHA256SUMS', text(`${sums.join('\n')}\n`));
 }

@@ -73,12 +73,10 @@ export async function createSheet(
       [boardId, name, createdBy],
     );
     const id = rows[0].id as string;
-    for (const p of found) {
-      await client.query(
-        'INSERT INTO sheet_images (sheet_id, image_id) VALUES ($1,$2)',
-        [id, p.id],
-      );
-    }
+    await client.query(
+      'INSERT INTO sheet_images (sheet_id, image_id) SELECT $1, unnest($2::uuid[])',
+      [id, found.map((p) => p.id)],
+    );
     await saveSnapshotAndProjectInTransaction(
       client,
       id,
@@ -137,12 +135,11 @@ export async function addImages(
       [sheetId],
     );
     const stored = (snapshot[0]?.elements ?? []) as unknown[];
-    for (const p of toAdd) {
-      await client.query(
-        'INSERT INTO sheet_images (sheet_id, image_id) VALUES ($1,$2) ON CONFLICT DO NOTHING',
-        [sheetId, p.id],
-      );
-    }
+    await client.query(
+      `INSERT INTO sheet_images (sheet_id, image_id)
+       SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING`,
+      [sheetId, toAdd.map((p) => p.id)],
+    );
     const saved = await saveSnapshotAndProjectInTransaction(
       client,
       sheetId,

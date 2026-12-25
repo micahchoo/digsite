@@ -13,5 +13,8 @@
 }
 
 api.{$DOMAIN} {
+	# The API sends JSON as it is; a sheet's scene is a fifth of the size
+	# compressed. Pictures are left alone (Caddy compresses text types only).
+	encode zstd gzip
 	reverse_proxy server:8800
 }

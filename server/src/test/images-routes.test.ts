@@ -8,7 +8,8 @@ import type { AddressInfo } from 'node:net';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { createHttpServer } from '../app.ts';
 import { paintLadder } from '../boards/ladder.ts';
-import { originalKey, previewKey } from '../boards/paths.ts';
+import { originalKey, pngPreviewKey, previewKey } from '../boards/paths.ts';
+import { removeImage } from '../boards/removal.ts';
 import { pool } from '../db/pool.ts';
 import { storageFromEnv } from '../storage/index.ts';
 
@@ -36,9 +37,9 @@ class Session {
   private async raw(
     method: string,
     path: string,
-    init: { json?: unknown } = {},
+    init: { json?: unknown; headers?: Record<string, string> } = {},
   ): Promise<{ status: number; headers: Headers; buf: Buffer }> {
-    const headers: Record<string, string> = { Origin: base };
+    const headers: Record<string, string> = { Origin: base, ...init.headers };
     if (this.cookie) headers.cookie = this.cookie;
     let body: string | undefined;
     if (init.json !== undefined) {
@@ -52,8 +53,8 @@ class Session {
     return { status: res.status, headers: res.headers, buf };
   }
 
-  get(path: string) {
-    return this.raw('GET', path);
+  get(path: string, headers: Record<string, string> = {}) {
+    return this.raw('GET', path, { headers });
   }
   post(path: string, json?: unknown) {
     return this.raw('POST', path, { json });
@@ -136,6 +137,31 @@ describe('GET /images/:id/preview', () => {
     expect(res.headers.get('content-type')).toBe('image/png');
     expect(res.headers.get('cache-control')).toBe('private, max-age=300');
 
+    // Asked about again, the same picture is not sent again; a different
+    // tag gets it, and a picture gone missing is still a 404.
+    const tag = res.headers.get('etag') as string;
+    const again = await owner.get(`/images/${imageId}/preview`, {
+      'If-None-Match': tag,
+    });
+    expect(again.status).toBe(304);
+    expect(again.buf.length).toBe(0);
+    expect(again.headers.get('cache-control')).toBe('private, max-age=300');
+    const weak = await owner.get(`/images/${imageId}/preview`, {
+      'If-None-Match': `W/${tag}`,
+    });
+    expect(weak.status).toBe(304);
+    const other = await owner.get(`/images/${imageId}/preview`, {
+      'If-None-Match': '"other"',
+    });
+    expect(other.status).toBe(200);
+    await pool.query('UPDATE images SET missing = true WHERE id = $1', [
+      imageId,
+    ]);
+    const gone = await owner.get(`/images/${imageId}/preview`, {
+      'If-None-Match': tag,
+    });
+    expect(gone.status).toBe(404);
+
     const img = await loadImage(res.buf);
     expect(img.width).toBe(128);
     expect(img.height).toBe(128);
@@ -172,17 +198,32 @@ describe('GET /images/:id/preview', () => {
     );
 
     expect(await storage.exists(previewKey(boardId, sha256))).toBe(false);
+    // One kept as PNG by an older server is replaced, not served.
+    await storage.put(
+      pngPreviewKey(boardId, sha256),
+      big.encodeSync('png'),
+      'image/png',
+    );
     const res = await owner.get(`/images/${imageId}/preview`);
     expect(res.status).toBe(200);
     const img = await loadImage(res.buf);
     expect(img.width).toBe(1024);
     expect(img.height).toBe(512);
+    expect(res.headers.get('content-type')).toBe('image/webp');
     expect(await storage.exists(previewKey(boardId, sha256))).toBe(true);
+    expect(await storage.exists(pngPreviewKey(boardId, sha256))).toBe(false);
 
     // Second request reads the cache — same bytes, not a re-decode.
     const cached = await owner.get(`/images/${imageId}/preview`);
     expect(cached.status).toBe(200);
     expect(cached.buf.equals(res.buf)).toBe(true);
+
+    // Removing the picture removes this copy of it too.
+    const { rows } = await pool.query('SELECT * FROM images WHERE id = $1', [
+      imageId,
+    ]);
+    await removeImage(rows[0]);
+    expect(await storage.exists(previewKey(boardId, sha256))).toBe(false);
   });
 
   test('a missing image 404s regardless of what is on disk', async () => {
@@ -211,5 +252,81 @@ describe('GET /images/:id/preview', () => {
 
     const res = await owner.get(`/images/${imageId}/preview`);
     expect(res.status).toBe(404);
+  });
+});
+
+describe('pictures of a board', () => {
+  async function boardOf(count: number, name: string) {
+    const ts = `${name}-${Date.now()}`;
+    const owner = await signUpOrIn(`${ts}@example.test`, 'owner');
+    const group = withId((await owner.post('/groups', { name: ts })).buf);
+    const { id: boardId } = withId(
+      (
+        await owner.post(`/groups/${group.id}/boards`, {
+          name: 'B',
+          open: true,
+        })
+      ).buf,
+    );
+    const { rows } = await pool.query<{ id: string }>(
+      `INSERT INTO images (board_id, slot, sha256, name, width, height, uploaded_by, status, uploaded_at)
+       SELECT $1, n, 'sha-' || n, 'img', 20, 10, 'tester', 'ready', now() + n * interval '1 second'
+       FROM generate_series(0, $2 - 1) n RETURNING id`,
+      [boardId, count],
+    );
+    await pool.query('UPDATE boards SET image_count = $2 WHERE id = $1', [
+      boardId,
+      count,
+    ]);
+    return { owner, groupId: group.id, boardId, ids: rows.map((r) => r.id) };
+  }
+
+  test('a selection of a thousand is answered whole, in its own order, with ranks', async () => {
+    const { owner, boardId, ids } = await boardOf(1000, 'by-ids');
+    const sort = 'uploaded_at.asc';
+    const wanted = [...ids].reverse();
+    const res = await owner.post(`/boards/${boardId}/images/by-ids`, {
+      sort,
+      ids: wanted,
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('x-order-version')).toBeTruthy();
+    const { images } = JSON.parse(res.buf.toString()) as {
+      images: { id: string; rank: number }[];
+    };
+    expect(images.map((i) => i.id)).toEqual(wanted);
+    expect(images[0]?.rank).toBe(999);
+
+    const bad = await owner.post(`/boards/${boardId}/images/by-ids`, {
+      sort,
+      ids: ['not-an-id'],
+    });
+    expect(bad.status).toBe(400);
+  });
+
+  test('a group lists the newest painted pictures of each board, and builds no order for it', async () => {
+    const { owner, groupId, boardId, ids } = await boardOf(8, 'previews');
+    // Of the newest six (7..2): 7 is not painted and 6 is gone.
+    await pool.query(`UPDATE images SET status = 'pending' WHERE id = $1`, [
+      ids[7],
+    ]);
+    await pool.query('UPDATE images SET missing = true WHERE id = $1', [
+      ids[6],
+    ]);
+    const listed = async (query: string) =>
+      JSON.parse(
+        (await owner.get(`/groups/${groupId}/boards${query}`)).buf.toString(),
+      ) as { previewImageIds?: string[] }[];
+    expect((await listed('?previews=1'))[0]?.previewImageIds).toEqual([
+      ids[5] as string,
+      ids[4] as string,
+      ids[3] as string,
+    ]);
+    expect((await listed(''))[0]?.previewImageIds).toBeUndefined();
+    const { rows } = await pool.query(
+      'SELECT 1 FROM board_rank_state WHERE board_id = $1',
+      [boardId],
+    );
+    expect(rows).toEqual([]);
   });
 });

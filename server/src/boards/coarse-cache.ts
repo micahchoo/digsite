@@ -37,9 +37,25 @@ function tileKey(z: number, x: number, y: number): string {
   return `${z}/${x}-${y}`;
 }
 
-export function hasResidentSort(boardId: string, sortId: string): boolean {
-  return cache.has(entryKey(boardId, sortId));
+// As in tiles-cache.ts: tiles of an old build, read or drawn across an
+// invalidation, must not be installed after it. They were, and every later
+// viewer got the old build until the next change (2026-12-24).
+const generations = new Map<string, number>();
+let everyBoard = 0;
+
+/** Taken before the state of a sort is read; its tiles are installed only
+ * if the board has not been invalidated since. */
+export function residentGeneration(boardId: string): string {
+  return `${everyBoard}.${generations.get(boardId) ?? 0}`;
 }
+
+// Loads under way, so the first tiles of a view, asked for together, read
+// a sort's files once (5,216 at a million images) and not once each.
+const loading = new Map<string, Promise<boolean>>();
+const LOAD_WAIT_MS = 2_000;
+// Sorts found bigger than the whole budget, by the load that found it: not
+// read again for every tile.
+const tooBig = new Map<string, string>();
 
 /** Bytes every resident (board, sort) set holds right now — `totalBytes` is
  * already kept in step with every insert/evict below, so this just exposes
@@ -76,7 +92,8 @@ function evictUntilFits(incoming: number): void {
 }
 
 /** Installs a whole (board, sort)'s tile buffers as one resident unit.
- * Returns false (and caches nothing) when this sort alone is bigger than
+ * Returns false (and caches nothing) when the board was invalidated after
+ * `since` (residentGeneration), or when this sort alone is bigger than
  * the whole budget — the caller falls back to per-tile disk reads
  * (`X-Cache: disk`) rather than spin evicting everything for a set that can
  * never fit. */
@@ -85,14 +102,20 @@ export function setResidentSort(
   sortId: string,
   tiles: Map<string, Buffer>,
   version: string,
+  since: string,
 ): boolean {
+  if (residentGeneration(boardId) !== since) return false;
   let bytes = 0;
   for (const buf of tiles.values()) bytes += buf.length;
   if (bytes > budgetBytes()) return false;
 
   const key = entryKey(boardId, sortId);
   const existing = cache.get(key);
-  if (existing) totalBytes -= existing.bytes;
+  if (existing) {
+    // Out of the map too, or making room could count it out a second time.
+    totalBytes -= existing.bytes;
+    cache.delete(key);
+  }
   evictUntilFits(bytes);
   cache.set(key, { tiles, bytes, version });
   totalBytes += bytes;
@@ -113,12 +136,46 @@ export function setResidentSort(
  * false (a sort bigger than COARSE_BUDGET_MB), so correctness never
  * depended on this running — only "does a restarted process re-warm a
  * whole sort at once, or one GET per tile until the next materialise" did. */
-export async function loadResidentSortFromDisk(
+export function loadResidentSortFromDisk(
   boardId: string,
   sortId: string,
   version: string,
+  since: string,
 ): Promise<boolean> {
-  if (hasResidentSort(boardId, sortId)) return true;
+  const key = entryKey(boardId, sortId);
+  if (cache.get(key)?.version === version) return Promise.resolve(true);
+  const load = `${key} ${version} ${since}`;
+  if (tooBig.get(key) === load) return Promise.resolve(false);
+  const underWay = loading.get(load);
+  if (underWay) return underWay;
+  const mine = readSort(boardId, sortId)
+    .then((tiles) => {
+      if (tiles.size === 0) return false;
+      if (setResidentSort(boardId, sortId, tiles, version, since)) return true;
+      if (residentGeneration(boardId) === since) tooBig.set(key, load);
+      return false;
+    })
+    // One bad object is not a reason to serve none of the others.
+    .catch((err) => {
+      console.error('coarse tiles: load failed', key, err);
+      return false;
+    })
+    .finally(() => loading.delete(load));
+  // Nobody waits longer than this from the load's start: an S3 read has no
+  // time limit, and one that hung held every coarse tile of the sort. The
+  // caller then reads its one tile, and the load installs if it ever ends.
+  const joined = Promise.race([
+    mine,
+    Bun.sleep(LOAD_WAIT_MS).then(() => false),
+  ]);
+  loading.set(load, joined);
+  return joined;
+}
+
+async function readSort(
+  boardId: string,
+  sortId: string,
+): Promise<Map<string, Buffer>> {
   const storage = storageFromEnv();
   const prefix = coarseTilesPrefix(boardId, sortId);
   const tiles = new Map<string, Buffer>();
@@ -149,25 +206,30 @@ export async function loadResidentSortFromDisk(
     );
   }
 
-  if (tiles.size === 0) return false;
-  return setResidentSort(boardId, sortId, tiles, version);
+  return tiles;
 }
 
-/** Drops a board's resident sorts — every one, since staleness
- * (change.ts#boardChanged) applies to the whole board and a targeted rebuild
- * (`forceRebuildRank`) doesn't know which sorts had files materialised.
- * Mirrors `tiles-cache.ts#invalidateComposedTiles`'s board-wide sweep. */
 /** Drops every resident sort, for a process that may have missed
  * invalidations (invalidation.ts, on reconnect). */
 export function invalidateAllResidentSorts(): void {
+  everyBoard++;
   cache.clear();
+  tooBig.clear();
   totalBytes = 0;
 }
 
-export function invalidateResidentSort(boardId: string): void {
+/** Drops a board's resident sorts: `sortIds`, or every one. */
+export function invalidateResidentSort(
+  boardId: string,
+  sortIds?: readonly string[],
+): void {
+  generations.set(boardId, (generations.get(boardId) ?? 0) + 1);
   const prefix = `${boardId}:`;
   for (const [k, v] of cache) {
-    if (k.startsWith(prefix)) {
+    if (
+      k.startsWith(prefix) &&
+      (sortIds?.includes(k.slice(prefix.length)) ?? true)
+    ) {
       totalBytes -= v.bytes;
       cache.delete(k);
     }

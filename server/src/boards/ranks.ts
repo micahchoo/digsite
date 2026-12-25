@@ -13,9 +13,10 @@ import { COLS, type Zoom, tileRanks } from '@digsite/shared/board/grid';
 // Measured 2026-09-23 on a 1,000,000-image board: the board_ranks table
 // this replaces rebuilt in 1.5-6.0 s per sort; slot_order in 0.3-1.1 s,
 // loading in 28 ms and decoding in 13 ms.
-import { type Sort, sortId } from '@digsite/shared/board/sort';
+import { type Sort, parseSortId, sortId } from '@digsite/shared/board/sort';
 import { pool } from '../db/pool.ts';
 import { env } from '../env.ts';
+import { schedule } from '../worker/schedule.ts';
 import { catchUp, invalidate } from './invalidation.ts';
 import { ensurePropertyIndex } from './property-index.ts';
 
@@ -184,7 +185,11 @@ export async function forceRebuildRank(
  * build landed after that. A non-racing forced rebuild always sees an
  * older built_at, so it still rebuilds. See ranks.test.ts's concurrent
  * rebuild test. */
-async function rebuildRank(boardId: string, sort: Sort): Promise<void> {
+async function rebuildRank(
+  boardId: string,
+  sort: Sort,
+  asked = true,
+): Promise<void> {
   const sid = sortId(sort);
   const requestedAt = new Date();
   // docs/phases/6-product.md "Typed properties complete": an expression
@@ -198,6 +203,13 @@ async function rebuildRank(boardId: string, sort: Sort): Promise<void> {
       // best-effort, see above.
     }
   }
+  // A first build has no row for a change to mark while it runs, so it
+  // puts one there first, stale until the build is in.
+  await pool.query(
+    `INSERT INTO board_rank_state (board_id, sort_id, built_at, stale)
+     VALUES ($1, $2, 'epoch', true) ON CONFLICT DO NOTHING`,
+    [boardId, sid],
+  );
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -205,7 +217,8 @@ async function rebuildRank(boardId: string, sort: Sort): Promise<void> {
       `${boardId}:${sid}`,
     ]);
     const { rows: raced } = await client.query(
-      'SELECT built_at FROM board_rank_state WHERE board_id = $1 AND sort_id = $2',
+      `SELECT built_at, xmin::text AS row FROM board_rank_state
+       WHERE board_id = $1 AND sort_id = $2`,
       [boardId, sid],
     );
     const builtAt = raced[0]?.built_at as Date | undefined;
@@ -215,6 +228,12 @@ async function rebuildRank(boardId: string, sort: Sort): Promise<void> {
     }
     // A rebuild makes any materialised coarse tiles describe old ranks, so
     // materialised_at is cleared until materialise runs again.
+    //
+    // A change that commits while the order is being read marks this row,
+    // and its picture is not in the order. The row is then another version
+    // (xmin) than the one read above, and the order stays stale. Written
+    // `stale = false` always, the mark was lost and the picture was off the
+    // map until some later change.
     await client.query(
       `INSERT INTO board_rank_state
          (board_id, sort_id, built_at, stale, last_requested_at, slot_order)
@@ -222,9 +241,11 @@ async function rebuildRank(boardId: string, sort: Sort): Promise<void> {
          SELECT COALESCE(string_agg(int4send(slot), ''::bytea ORDER BY ${orderExpr(sort)}), ''::bytea)
          FROM images WHERE board_id = $1))
        ON CONFLICT (board_id, sort_id) DO UPDATE SET
-         built_at = now(), stale = false, last_requested_at = now(),
+         built_at = now(), stale = (board_rank_state.xmin::text <> $4),
+         last_requested_at = CASE WHEN $3 THEN now()
+                             ELSE board_rank_state.last_requested_at END,
          materialised_at = NULL, slot_order = EXCLUDED.slot_order`,
-      [boardId, sid],
+      [boardId, sid, asked, raced[0]?.row ?? ''],
     );
     await client.query('COMMIT');
   } catch (err) {
@@ -233,7 +254,7 @@ async function rebuildRank(boardId: string, sort: Sort): Promise<void> {
   } finally {
     client.release();
   }
-  await invalidate({ kind: 'ranks', boardId });
+  await invalidate({ kind: 'ranks', boardId, sortIds: [sid] });
 }
 
 type State = { stale: boolean; version: string; lastRequested: Date };
@@ -258,25 +279,36 @@ async function readState(boardId: string, sid: string): Promise<State | null> {
 async function freshState(
   boardId: string,
   sort: Sort,
+  asked = true,
 ): Promise<{ state: State | null; built: boolean; ms: number }> {
   const sid = sortId(sort);
   const state = await readState(boardId, sid);
   if (state && !state.stale) {
     // One extra UPDATE per read only when the throttle window has passed,
     // decided here rather than in SQL so the usual case costs no write.
-    if (Date.now() - state.lastRequested.getTime() > TOUCH_THROTTLE_MS) {
+    if (
+      asked &&
+      Date.now() - state.lastRequested.getTime() > TOUCH_THROTTLE_MS
+    ) {
       await touchLastRequested(boardId, sid);
     }
     return { state, built: false, ms: 0 };
   }
   const start = performance.now();
-  await rebuildRank(boardId, sort);
+  await rebuildRank(boardId, sort, asked);
+  // Nobody has asked for this sort before, or not in a while, so no job is
+  // looking after it: have one draw its coarse tiles. From the build, once,
+  // and never from finding them undrawn: a draw that always fails would be
+  // queued by every reader.
+  if (asked && (!state || !isKeptWarm(state.lastRequested))) {
+    await schedule('rank-rebuild', { boardId }, 'soon');
+  }
   const ms = performance.now() - start;
   return { state: await readState(boardId, sid), built: true, ms };
 }
 
 /** Rebuilds (board, sort) if needed; for callers that need the order to be
- * current but do not read it (the rank-rebuild job, warming at startup). */
+ * current but do not read it (warming at startup). */
 export async function ensureRank(
   boardId: string,
   sort: Sort,
@@ -285,16 +317,85 @@ export async function ensureRank(
   return { built, ms };
 }
 
+// How long after its last reader a sort is still rebuilt, and its coarse
+// tiles redrawn, on every change to its board. A sort tried once was kept
+// up for good: on a million images that is a rebuild and a 24 s redraw,
+// per sort, per burst of uploads. Past this it waits, stale, and the next
+// reader rebuilds it, as with a sort never built.
+const KEEP_WARM_MS = 7 * 24 * 60 * 60 * 1000;
+
+function isKeptWarm(lastRequested: Date): boolean {
+  return Date.now() - lastRequested.getTime() < KEEP_WARM_MS;
+}
+
+/** For the rank-rebuild job: brings each sort somebody still uses up to
+ * date, and names those whose coarse tiles are not drawn. Not itself a
+ * request, so it does not keep a sort in use. */
+export async function refreshSortsInUse(boardId: string): Promise<Sort[]> {
+  const { rows } = await pool.query<{ sort_id: string; last: Date }>(
+    'SELECT sort_id, last_requested_at AS last FROM board_rank_state WHERE board_id = $1',
+    [boardId],
+  );
+  for (const row of rows) {
+    const sort = isKeptWarm(row.last) ? parseSortId(row.sort_id) : null;
+    if (sort) await freshState(boardId, sort, false);
+  }
+  const { rows: undrawn } = await pool.query<{ sort_id: string; last: Date }>(
+    `SELECT sort_id, last_requested_at AS last FROM board_rank_state r
+     WHERE board_id = $1 AND NOT stale AND materialised_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.kind = 'materialise'
+         AND j.state = 'pending' AND j.payload->>'boardId' = $1::text
+         AND j.payload->>'sortId' = r.sort_id)`,
+    [boardId],
+  );
+  return undrawn.flatMap(
+    (row) => (isKeptWarm(row.last) && parseSortId(row.sort_id)) || [],
+  );
+}
+
+/** At server start: the boards somebody still uses whose order is stale or
+ * whose coarse tiles are not drawn, with no job left to see to it (a
+ * property edit queues none), get one. Not itself a request. */
+export async function refreshBoardsInUse(limit = 20): Promise<void> {
+  const { rows } = await pool.query<{ board_id: string }>(
+    `SELECT board_id FROM board_rank_state
+     WHERE (stale OR materialised_at IS NULL) AND last_requested_at > $1
+     GROUP BY board_id ORDER BY max(last_requested_at) DESC LIMIT $2`,
+    [new Date(Date.now() - KEEP_WARM_MS), limit],
+  );
+  for (const row of rows) {
+    await schedule('rank-rebuild', { boardId: row.board_id }, 'soon');
+  }
+}
+
 /** The current order of (board, sort), rebuilt first if needed. Decoded
- * once per build per process; after that, one state-row read per call. */
+ * once per build per process; after that, one state-row read per call.
+ * `asked` is false for work nobody asked for (materialise), which must not
+ * keep the sort in use. */
 export async function rankOrder(
   boardId: string,
   sort: Sort,
+  asked = true,
 ): Promise<RankOrder> {
-  const { state } = await freshState(boardId, sort);
+  const { state } = await freshState(boardId, sort, asked);
   const key = `${boardId}:${sortId(sort)}`;
   const cached = orders.get(key);
   if (cached && state && cached.version === state.version) return cached;
+  if (!state) return loadOrder(boardId, sort);
+  const load = `${key}:${state.version}`;
+  const underWay = loading.get(load);
+  if (underWay) return underWay;
+  const mine = loadOrder(boardId, sort).finally(() => loading.delete(load));
+  loading.set(load, mine);
+  return mine;
+}
+
+// Order loads under way, by build. The tiles of a view are asked for
+// together, and each read and decoded the order for itself: 4 MB and 50 ms
+// of the main thread at a million images, times the tiles.
+const loading = new Map<string, Promise<RankOrder>>();
+
+async function loadOrder(boardId: string, sort: Sort): Promise<RankOrder> {
   const { rows } = await pool.query(
     `SELECT built_at::text AS version, slot_order
      FROM board_rank_state WHERE board_id = $1 AND sort_id = $2`,
@@ -308,7 +409,7 @@ export async function rankOrder(
   // A new build: before anything is drawn under its version, this process
   // applies every invalidation published before it (roadmap item 7).
   await catchUp();
-  remember(key, order);
+  remember(`${boardId}:${sortId(sort)}`, order);
   return order;
 }
 
@@ -387,26 +488,13 @@ export async function imageIdsInRankBand(
   return idsForSlots(boardId, slots);
 }
 
-/** Images in rank order, for `GET /boards/:id/images` — the click-to-image
- * lookup and the sheet-member picker both page through this. */
-export async function imagesInRankOrder(
-  { boardId, order }: Build,
+/** The slots of ranks `from`.. in rank order, for `GET /boards/:id/images`
+ * — the click-to-image lookup and the sheet-member picker page through it. */
+export function slotsInRankOrder(
+  { order }: Build,
   from: number,
   count: number,
-): Promise<{ rank: number; imageId: string }[]> {
+): number[] {
   const start = Math.max(0, from);
-  const slots = [
-    ...order.slotOfRank.subarray(
-      start,
-      Math.min(start + count, order.slotOfRank.length),
-    ),
-  ];
-  if (slots.length === 0) return [];
-  const { rows } = await pool.query(
-    'SELECT slot, id FROM images WHERE board_id = $1 AND slot = ANY($2::int[])',
-    [boardId, slots],
-  );
-  return rows
-    .map((row) => ({ rank: rankOf(order, row.slot), imageId: row.id }))
-    .sort((a, b) => a.rank - b.rank);
+  return [...order.slotOfRank.subarray(start, start + count)];
 }

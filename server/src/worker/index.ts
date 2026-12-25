@@ -17,6 +17,7 @@ import {
   planUnits,
 } from './jobs.ts';
 import { workerLoop } from './loop.ts';
+import { putBack, putBackAbandoned } from './schedule.ts';
 
 const POLL_INTERVAL_MS = 500;
 
@@ -37,22 +38,16 @@ const BACKOFF_MS = [1_000, 10_000, 60_000];
 // next poll anywhere hands the job back as a spent attempt. Longer than any
 // single step inside a job, so a live but busy event loop never loses one.
 const LEASE_MS = 60_000;
+// A lease lasts a minute, so looking for expired ones on every idle poll,
+// twice a second all day, finds nothing sooner that matters.
+const REAP_INTERVAL_MS = 5_000;
 const ABANDONED = 'the worker stopped while running this job (lease expired)';
 
 /** Returns running jobs whose worker died to the queue. The dead attempt
  * counts: a job that kills its worker every time (a file that exhausts
  * memory) must end `failed`, not take the next worker down with it. */
 async function reapAbandoned(): Promise<void> {
-  const { rows } = await pool.query(
-    `UPDATE jobs SET
-       attempts = attempts + 1,
-       state = CASE WHEN attempts + 1 >= $1 THEN 'failed' ELSE 'pending' END,
-       run_after = now(), lease_until = NULL, last_error = $2
-     WHERE state = 'running' AND lease_until < now()
-     RETURNING kind, payload, state`,
-    [MAX_ATTEMPTS_BACKOFF, ABANDONED],
-  );
-  for (const row of rows) {
+  for (const row of await putBackAbandoned(MAX_ATTEMPTS_BACKOFF, ABANDONED)) {
     if (row.state === 'failed')
       await onJobFailedFinal(row.kind, row.payload, ABANDONED);
   }
@@ -88,8 +83,9 @@ async function claim(concurrency: number): Promise<ClaimedJob[]> {
   return rows;
 }
 
-async function finish(id: number): Promise<void> {
-  await pool.query('DELETE FROM jobs WHERE id = $1', [id]);
+async function finish(ids: number[]): Promise<void> {
+  if (ids.length === 0) return;
+  await pool.query('DELETE FROM jobs WHERE id = ANY($1)', [ids]);
 }
 
 /** `last_error` is written on every attempt, not only the final one —
@@ -114,20 +110,10 @@ async function fail(
     return;
   }
   const delayMs = isDecodeError ? 0 : (BACKOFF_MS[attempts - 1] ?? 60_000);
-  await pool.query(
-    `UPDATE jobs SET state = 'pending', attempts = $2, lease_until = NULL,
-       run_after = now() + ($3 || ' milliseconds')::interval,
-       last_error = $4
-     WHERE id = $1`,
-    [job.id, attempts, String(delayMs), reason],
-  );
+  await putBack(job.id, attempts, delayMs, reason);
 }
 
-async function settle(job: ClaimedJob, error: unknown): Promise<void> {
-  if (error === null) {
-    await finish(job.id);
-    return;
-  }
+async function giveBack(job: ClaimedJob, error: unknown): Promise<void> {
   const reason = error instanceof Error ? error.message : String(error);
   console.error(`[worker] job ${job.id} (${job.kind}) failed:`, error);
   await fail(job, reason, error instanceof DecodeError);
@@ -140,14 +126,26 @@ async function runUnits(units: Unit[], concurrency: number): Promise<void> {
   const lane = async () => {
     for (let unit = queue.shift(); unit; unit = queue.shift()) {
       const outcomes = await unit.run();
-      await Promise.all(
-        unit.jobs.map((job, i) => settle(job, outcomes[i] ?? null)),
-      );
+      const errorOf = (i: number) => outcomes[i] ?? null;
+      // One statement per unit, not per job: a unit is up to a page of
+      // ladder jobs, and each DELETE was its own committed write. Never
+      // across units, or finished work would wait on a slow one.
+      await Promise.all([
+        finish(
+          unit.jobs.filter((_, i) => errorOf(i) === null).map((job) => job.id),
+        ),
+        ...unit.jobs.flatMap((job, i) =>
+          errorOf(i) === null ? [] : [giveBack(job, errorOf(i))],
+        ),
+      ]);
     }
   };
-  await Promise.all(
+  // Every lane to its end, even if one throws: the caller stops renewing
+  // the leases of the batch when this returns.
+  const lanes = await Promise.allSettled(
     Array.from({ length: Math.min(concurrency, units.length) }, lane),
   );
+  for (const l of lanes) if (l.status === 'rejected') throw l.reason;
 }
 
 /** Claims up to `concurrency` units' worth of due jobs and runs them once.
@@ -156,8 +154,9 @@ async function runUnits(units: Unit[], concurrency: number): Promise<void> {
  * `drain()` correctly stops without waiting for it. */
 export async function pollOnce(
   concurrency: number = env.WORKER_CONCURRENCY,
+  reap = true,
 ): Promise<number> {
-  await reapAbandoned();
+  if (reap) await reapAbandoned();
   const jobs = await claim(concurrency * GROUP);
   if (jobs.length === 0) return 0;
   const stopRenewing = renewLeases(jobs.map((job) => job.id));
@@ -192,9 +191,13 @@ export function startWorker(
   afterBatch: (jobs: number) => void = () => {},
 ): void {
   if (stopLoop) return;
+  let reapedAt = Number.NEGATIVE_INFINITY;
   stopLoop = workerLoop(
     async () => {
-      const jobs = await pollOnce(concurrency);
+      const now = performance.now();
+      const reap = now - reapedAt >= REAP_INTERVAL_MS;
+      if (reap) reapedAt = now;
+      const jobs = await pollOnce(concurrency, reap);
       afterBatch(jobs);
       return jobs;
     },

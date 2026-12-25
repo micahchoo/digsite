@@ -21,6 +21,7 @@ import type {
   SceneClientPayload,
   SceneServerPayload,
 } from '@digsite/shared/api';
+import { type Versioned, mergeByVersion } from '@digsite/shared/sheet/merge';
 import { createAdapter } from '@socket.io/postgres-adapter';
 import { fromNodeHeaders } from 'better-auth/node';
 import { Pool } from 'pg';
@@ -34,6 +35,11 @@ import { getSnapshotElements, saveSnapshotAndProject } from './snapshot.ts';
 import { verifyStamps } from './stamps.ts';
 
 const DEBOUNCE_MS = 1500;
+const RETRY_MAX_MS = 30_000;
+// A client sends its whole scene in one message. At Socket.IO's own 1 MB
+// (about 900 claims) the server hung up on a page that has only polling, and
+// the page rejoined and sent it again without end.
+const MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
 // One for the adapter's LISTEN, two for its notifies and attachment reads.
 const ADAPTER_CONNECTIONS = 3;
 // Presence (docs/phases/2-sheet.md section 3): server-enforced, not a hint
@@ -90,10 +96,16 @@ export function roomCounts(): { rooms: number; peers: number } {
   return { rooms: peers.size, peers: peerTotal };
 }
 
-const pending = new Map<
-  string,
-  { timer: ReturnType<typeof setTimeout>; latest: unknown[] }
->();
+/** What this process holds of a sheet that the database does not. */
+type Unsaved = {
+  /** Sent since the last save began. */
+  waiting: unknown[] | null;
+  /** In a save that has not committed. */
+  saving: unknown[] | null;
+  timer: ReturnType<typeof setTimeout> | null;
+  failures: number;
+};
+const unsaved = new Map<string, Unsaved>();
 
 const roomServers = new Set<SocketIOServer>();
 
@@ -113,24 +125,93 @@ export function broadcastSheetScene(
   roomStats.broadcasts++;
 }
 
-function scheduleSnapshot(sheetId: string, elements: unknown[]): void {
-  const entry = pending.get(sheetId);
-  if (entry) clearTimeout(entry.timer);
-  const timer = setTimeout(() => {
-    pending.delete(sheetId);
-    saveSnapshotAndProject(sheetId, elements)
-      .then((r) => {
-        roomStats.snapshots++;
-        roomStats.lastProjectionMs = r.projectionMs;
-      })
-      .catch((err) => console.error('snapshot failed', sheetId, err));
-  }, DEBOUNCE_MS);
-  pending.set(sheetId, { timer, latest: elements });
+function merged(a: unknown[], b: unknown[]): unknown[] {
+  return mergeByVersion(a as Versioned[], b as Versioned[]);
+}
+
+/** `elements` with the scenes this process has not saved yet. */
+function withUnsaved(sheetId: string, elements: unknown[]): unknown[] {
+  const entry = unsaved.get(sheetId);
+  return [entry?.saving, entry?.waiting].reduce<unknown[]>(
+    (all, held) => (held ? merged(held, all) : all),
+    elements,
+  );
+}
+
+/** The sheet as it is now, saved or not. */
+async function currentElements(sheetId: string): Promise<unknown[]> {
+  // Asked before the read as well: a save that commits during it is in
+  // neither the rows read nor what is still held after.
+  const held = withUnsaved(sheetId, []);
+  const stored = await getSnapshotElements(sheetId);
+  return withUnsaved(sheetId, merged(held, stored));
+}
+
+/** Saves the sheet once it goes quiet, with every scene sent since the last
+ * save. Merged, not replaced: each sender's scene lacks what another did in
+ * the same moment, and only the last sender's was saved (2026-12-24). */
+function scheduleSnapshot(sheetId: string, sent: unknown[]): void {
+  const entry = unsaved.get(sheetId) ?? {
+    waiting: null,
+    saving: null,
+    timer: null,
+    failures: 0,
+  };
+  unsaved.set(sheetId, entry);
+  entry.waiting = entry.waiting ? merged(entry.waiting, sent) : sent;
+  saveAfter(sheetId, entry, DEBOUNCE_MS);
+}
+
+function saveAfter(sheetId: string, entry: Unsaved, ms: number): void {
+  if (entry.timer) clearTimeout(entry.timer);
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    save(sheetId, entry);
+  }, ms);
+}
+
+/** A scene is let go of only when its save has committed. */
+async function save(sheetId: string, entry: Unsaved): Promise<void> {
+  // One at a time; the save under way takes what waits when it ends.
+  if (entry.saving || !entry.waiting) return;
+  entry.saving = entry.waiting;
+  entry.waiting = null;
+  let retryMs = 0;
+  try {
+    const r = await saveSnapshotAndProject(sheetId, entry.saving);
+    roomStats.snapshots++;
+    roomStats.lastProjectionMs = r.projectionMs;
+    entry.failures = 0;
+  } catch (err) {
+    console.error('snapshot failed', sheetId, err);
+    if (!isRefusal(err)) {
+      entry.waiting = entry.waiting
+        ? merged(entry.waiting, entry.saving)
+        : entry.saving;
+      retryMs = Math.min(RETRY_MAX_MS, 1000 * 2 ** entry.failures++);
+    }
+  }
+  entry.saving = null;
+  if (!entry.waiting) unsaved.delete(sheetId);
+  else if (retryMs > 0 || !entry.timer) saveAfter(sheetId, entry, retryMs);
+}
+
+/** Whether a save failed because of what was sent, not because of the
+ * database: again, it would fail again, and merged with what others send it
+ * would take their work down with it. */
+function isRefusal(err: unknown): boolean {
+  if (err instanceof TypeError || err instanceof RangeError) return true;
+  if (!(err instanceof Error)) return false;
+  if (err.message === 'sheet not found') return true;
+  // SQLSTATE classes: bad data, broken constraint, value too large.
+  const code = (err as { code?: unknown }).code;
+  return typeof code === 'string' && /^(22|23|54)...$/.test(code);
 }
 
 export function mountSheetRoom(httpServer: HttpServer): SocketIOServer {
   const io = new SocketIOServer(httpServer, {
     cors: { origin: env.WEB_ORIGIN, credentials: true },
+    maxHttpBufferSize: MAX_MESSAGE_BYTES,
   });
   // Its own small pool, not the app's: the adapter holds one connection for
   // LISTEN for as long as the server lives, and a pool of ten shared with
@@ -191,7 +272,9 @@ export function mountSheetRoom(httpServer: HttpServer): SocketIOServer {
           .get(payload.sheetId)
           ?.set(socket.id, { id: session.user.id, name: session.user.name });
 
-        const elements = await getSnapshotElements(payload.sheetId);
+        // With what is waiting to be saved: a page back from a lost
+        // connection must see, and compare itself with, the room as it is.
+        const elements = await currentElements(payload.sheetId);
         const present = await peersPayloadFor(io, payload.sheetId);
         const joined: JoinedPayload = { elements, peers: present.users };
         socket.emit('joined', joined);

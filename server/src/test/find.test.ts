@@ -139,12 +139,13 @@ describe('find and typed property sorts', () => {
 
 describe('a filter the grammar refuses', () => {
   test('is FilterRefused, which the route answers 400; nothing else is', async () => {
+    const build = await buildOf(boardId, requireSort('uploaded_at.desc'));
     await expect(
-      buildFilterSql(boardId, [{ key: '', op: 'eq', value: 1 } as never], 1),
+      buildFilterSql(build, [{ key: '', op: 'eq', value: 1 } as never], 1),
     ).rejects.toBeInstanceOf(FilterRefused);
     await expect(
       buildFilterSql(
-        boardId,
+        build,
         [{ key: 'name', op: 'nope', value: 1 } as never],
         1,
       ),

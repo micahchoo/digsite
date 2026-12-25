@@ -28,8 +28,9 @@ import { createHash } from 'node:crypto';
 import { pool } from '../db/pool.ts';
 import { QuotaExceeded, quotaRefusal } from '../storage/quota.ts';
 import { fromCamera, isCameraFile } from './camera.ts';
+import { boardChanged } from './change.ts';
 import { isProperties } from './properties.ts';
-import { type Source, type UploadedImage, uploadOne } from './upload.ts';
+import { type Source, type UploadedImage, addImage } from './upload.ts';
 import { validateUpload } from './validate.ts';
 
 export type Offered = {
@@ -112,12 +113,24 @@ export async function examine(
 
 /** Makes an examined file an image on the board. Throws StorageFull, or
  * whatever the database throws: those are never the file's fault. */
-export function store(
+export async function store(
   boardId: string,
   userId: string,
   examined: Examined,
 ): Promise<UploadedImage> {
-  return uploadOne(
+  const image = await storeInBatch(boardId, userId, examined);
+  await boardChanged(boardId);
+  return image;
+}
+
+/** `store` for one file of many: the caller says boardChanged for them
+ * all, after the last commit (upload.ts#addImage). */
+export function storeInBatch(
+  boardId: string,
+  userId: string,
+  examined: Examined,
+): Promise<UploadedImage> {
+  return addImage(
     boardId,
     userId,
     examined.name,
@@ -141,20 +154,22 @@ type Accepted = { name: string; id: string };
 export async function storeAll(
   boardId: string,
   userId: string,
-  files: readonly Examined[],
+  files: Iterable<Examined> | AsyncIterable<Examined>,
 ): Promise<StoredAll> {
   const images: UploadedImage[] = [];
-  for (const file of files) {
-    try {
-      images.push(await store(boardId, userId, file));
-    } catch (error) {
-      if (!(error instanceof QuotaExceeded)) throw error;
-      const accepted = images.map((image, i) => ({
-        name: files[i]?.name ?? '',
-        id: image.id,
-      }));
-      return { images, full: { ...quotaRefusal(error), accepted } };
+  const accepted: Accepted[] = [];
+  try {
+    for await (const file of files) {
+      const image = await storeInBatch(boardId, userId, file);
+      images.push(image);
+      accepted.push({ name: file.name, id: image.id });
     }
+  } catch (error) {
+    if (!(error instanceof QuotaExceeded)) throw error;
+    return { images, full: { ...quotaRefusal(error), accepted } };
+  } finally {
+    // However the batch ended, what landed is on the board.
+    if (images.length > 0) await boardChanged(boardId);
   }
   return { images, full: null };
 }

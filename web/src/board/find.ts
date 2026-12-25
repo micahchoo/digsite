@@ -274,7 +274,12 @@ export function useFind(
   // Words dim every match on screen, not only the first page of them: the
   // same question again, for the ranks in view. Meaning is a best-few list,
   // which a window does not change.
-  const windowed = asked && !byMeaning(question) && onScreen !== null;
+  // Nor does it when the first page already held every match. While there
+  // is no answer yet it is asked beside the first, so a search that is cut
+  // off waits for one reply, not two.
+  const complete = result !== null && result.count <= result.ranks.length;
+  const windowed =
+    asked && !byMeaning(question) && onScreen !== null && !complete;
   const inView = useRanked(
     view,
     windowed

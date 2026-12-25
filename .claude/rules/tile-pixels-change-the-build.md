@@ -28,7 +28,11 @@ take it back.
   `pagesRepainted` right after a ladder page is written, `boardChanged`
   after everything else the change touches. Today's callers: an upload,
   a paint, a ladder job that fails for good (the pending placeholder
-  goes), a property edit, an arrangement. The seam lint above fails the
+  goes), a property edit, an arrangement. A change that can move only some
+  sorts names them (an arrangement: `meaning`), or it throws away every
+  sort's coarse tiles. A write whose retry would change nothing (a property
+  edit) uses `changeBoard`, which commits the write and the mark together.
+  The seam lint above fails the
   build on a stale mark or a page event anywhere else.
 - **Publish the page event before the stale mark.** NOTIFY delivers in
   commit order. `invalidation.ts#catchUp`, which `rankOrder` runs on its

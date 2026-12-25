@@ -15,6 +15,7 @@ import { env } from '../env.ts';
 import { QuotaExceeded } from '../storage/quota.ts';
 import { schedule } from '../worker/schedule.ts';
 import { isCameraFile } from './camera.ts';
+import { boardChanged } from './change.ts';
 
 const IMAGE = /\.(png|jpe?g|webp|gif|avif)$/i;
 
@@ -124,10 +125,16 @@ export async function folderImport(
 
 const BATCH = 200; // files per job: one lease, then the next job
 const SKIPS_KEPT = 20;
+// How often an import says the board changed. Each time drops the board's
+// tiles everywhere and makes its viewers rebuild the order, so said per
+// file, a viewer of a large board did nothing else during an import.
+const ANNOUNCE_MS = 1000;
 
 /** One batch of an import: the next BATCH files, each validated and
  * uploaded exactly as a browser upload is; then the next batch is queued,
- * or the import is done. The cursor moves after every file. */
+ * or the import is done. The cursor moves after every file stored or
+ * skipped, and once for a run of unchanged ones: resumed inside a run, the
+ * import only looks at those files again. */
 export async function runFolderImportBatch(importId: string): Promise<void> {
   const { rows } = await pool.query(
     `SELECT board_id, user_id, path, files[next + 1 : next + $2] AS batch
@@ -140,70 +147,99 @@ export async function runFolderImportBatch(importId: string): Promise<void> {
   // module imports this one.
   const intake = await import('./intake.ts');
   const known = await filesKnown(job.board_id, job.path, job.batch);
-  for (const file of job.batch as string[]) {
-    const full = join(job.path, file);
-    const seen = await statOf(full);
-    // Unchanged since an earlier import put it on this board: passed over
-    // without reading it.
-    const was = known.get(full);
-    if (seen && was && was.size === seen.size && was.mtimeMs === seen.mtimeMs) {
-      await pool.query(
-        `UPDATE folder_imports SET next = next + 1, unchanged = unchanged + 1
-         WHERE id = $1`,
-        [importId],
-      );
-      continue;
-    }
-    const admitted = await admit(intake, job.board_id, job.path, file);
-    const skip = admitted.ok ? null : admitted.reason;
-    if (admitted.ok) {
-      // Not caught: a failure here is the server's (storage, database, a
-      // full disk), never this file's. The job retries with the cursor
-      // unmoved, and the import resumes on this file. Before, a missing
-      // DATA_DIR skipped every file of a 901-file import as its own fault.
-      try {
-        await intake.store(job.board_id, job.user_id, admitted);
-      } catch (error) {
-        // The group's storage is full: every later file would fail the
-        // same way, so the import stops here, cursor unmoved, and says
-        // why. Started again, it resumes on this file.
-        if (!(error instanceof QuotaExceeded)) throw error;
-        await pool.query(
-          `UPDATE folder_imports SET state = 'stopped', stop_reason = $2
-           WHERE id = $1`,
-          [
-            importId,
-            `group storage is full (${error.usedBytes} of ${error.quotaBytes} bytes)`,
-          ],
-        );
-        return;
+  let unchanged = 0;
+  const passUnchanged = async () => {
+    if (unchanged === 0) return;
+    const run = unchanged;
+    unchanged = 0;
+    await pool.query(
+      `UPDATE folder_imports SET next = next + $2, unchanged = unchanged + $2
+       WHERE id = $1`,
+      [importId, run],
+    );
+  };
+  let unsaid = false;
+  let saidAt = Number.NEGATIVE_INFINITY;
+  const say = async () => {
+    unsaid = false;
+    saidAt = performance.now();
+    await boardChanged(job.board_id);
+  };
+  try {
+    for (const file of job.batch as string[]) {
+      const full = join(job.path, file);
+      const seen = await statOf(full);
+      // Unchanged since an earlier import put it on this board: passed over
+      // without reading it.
+      const was = known.get(full);
+      if (
+        seen &&
+        was &&
+        was.size === seen.size &&
+        was.mtimeMs === seen.mtimeMs
+      ) {
+        unchanged++;
+        continue;
       }
-    }
-    // Its bytes are on the board now, stored this time or found there:
-    // the next import of this folder can pass it over while it is unchanged.
-    if (seen && (admitted.ok || admitted.status === 409)) {
-      await pool.query(
-        `INSERT INTO folder_files (board_id, path, size, mtime_ms)
+      // The cursor must point at this file before anything is done with it.
+      await passUnchanged();
+      const admitted = await admit(intake, job.board_id, job.path, file);
+      const skip = admitted.ok ? null : admitted.reason;
+      if (admitted.ok) {
+        // Not caught: a failure here is the server's (storage, database, a
+        // full disk), never this file's. The job retries with the cursor
+        // unmoved, and the import resumes on this file. Before, a missing
+        // DATA_DIR skipped every file of a 901-file import as its own fault.
+        try {
+          await intake.storeInBatch(job.board_id, job.user_id, admitted);
+          unsaid = true;
+          if (performance.now() - saidAt >= ANNOUNCE_MS) await say();
+        } catch (error) {
+          // The group's storage is full: every later file would fail the
+          // same way, so the import stops here, cursor unmoved, and says
+          // why. Started again, it resumes on this file.
+          if (!(error instanceof QuotaExceeded)) throw error;
+          await pool.query(
+            `UPDATE folder_imports SET state = 'stopped', stop_reason = $2
+           WHERE id = $1`,
+            [
+              importId,
+              `group storage is full (${error.usedBytes} of ${error.quotaBytes} bytes)`,
+            ],
+          );
+          return;
+        }
+      }
+      // Its bytes are on the board now, stored this time or found there:
+      // the next import of this folder can pass it over while it is unchanged.
+      if (seen && (admitted.ok || admitted.status === 409)) {
+        await pool.query(
+          `INSERT INTO folder_files (board_id, path, size, mtime_ms)
          VALUES ($1, $2, $3, $4)
          ON CONFLICT (board_id, path)
            DO UPDATE SET size = EXCLUDED.size, mtime_ms = EXCLUDED.mtime_ms`,
-        [job.board_id, full, seen.size, seen.mtimeMs],
-      );
-    }
-    await pool.query(
-      `UPDATE folder_imports SET next = next + 1,
+          [job.board_id, full, seen.size, seen.mtimeMs],
+        );
+      }
+      await pool.query(
+        `UPDATE folder_imports SET next = next + 1,
          imported = imported + $2, skipped = skipped + $3,
          skips = CASE WHEN $4::jsonb IS NOT NULL AND jsonb_array_length(skips) < $5
                  THEN skips || $4::jsonb ELSE skips END
        WHERE id = $1`,
-      [
-        importId,
-        skip ? 0 : 1,
-        skip ? 1 : 0,
-        skip ? JSON.stringify([{ file, reason: skip }]) : null,
-        SKIPS_KEPT,
-      ],
-    );
+        [
+          importId,
+          skip ? 0 : 1,
+          skip ? 1 : 0,
+          skip ? JSON.stringify([{ file, reason: skip }]) : null,
+          SKIPS_KEPT,
+        ],
+      );
+    }
+    await passUnchanged();
+  } finally {
+    // Before the import reads as done, and however the batch ended.
+    if (unsaid) await say();
   }
   const { rows: after } = await pool.query(
     `UPDATE folder_imports SET

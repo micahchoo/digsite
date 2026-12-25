@@ -95,7 +95,12 @@ import {
 import { DetailCache, containedRect, visibleRanks } from '../board/detail.ts';
 import { rankWindow, useFind } from '../board/find.ts';
 import { outlinesOf, pointedAt, useBoardPresence } from '../board/presence.ts';
-import { RankedView, identity, useRanked } from '../board/ranked-view.ts';
+import {
+  RankedView,
+  identity,
+  useRanked,
+  useRanksOf,
+} from '../board/ranked-view.ts';
 import { sectionMarkers, sectionsVisible } from '../board/sections-layer.ts';
 import {
   type Press,
@@ -133,6 +138,7 @@ import { Icon } from '../components/Icon.tsx';
 import { RenameInline } from '../components/RenameInline.tsx';
 import { ApiError, api } from '../lib/api.ts';
 import { plural } from '../lib/plural.ts';
+import { sharedRead } from '../lib/shared-read.ts';
 import { notifySheetsChanged } from '../lib/sheetEvents.ts';
 import { useVocabulary } from '../lib/vocabulary.ts';
 import { ReportWorking, useReport } from '../report/use-report.tsx';
@@ -499,8 +505,7 @@ export function Board() {
   useEffect(() => {
     let cancelled = false;
     setBoardError(null);
-    api
-      .getBoard(boardId)
+    sharedRead(`board ${boardId}`, () => api.getBoard(boardId))
       .then((b) => {
         if (cancelled) return;
         setBoard(b);
@@ -870,17 +875,13 @@ export function Board() {
     selection.imageIds,
   );
   const pointed = pointedAt(presence.viewers);
-  const pointedAnswer = useRanked(
-    view,
-    pointed.length ? `presence ${pointed.join(',')}` : null,
-    () => api.getBoardImagesByIds(boardId, currentSortId, pointed),
+  const pointedRanks = useRanksOf(view, pointed, (ids) =>
+    api.getBoardImagesByIds(boardId, currentSortId, ids),
   );
-  const outlines = useMemo(() => {
-    const rankOf = new Map<string, number>();
-    for (const img of pointedAnswer?.value?.images ?? [])
-      if (typeof img.rank === 'number') rankOf.set(img.id, img.rank);
-    return outlinesOf(presence.viewers, rankOf);
-  }, [presence.viewers, pointedAnswer]);
+  const outlines = useMemo(
+    () => outlinesOf(presence.viewers, pointedRanks),
+    [presence.viewers, pointedRanks],
+  );
   const othersHere = useMemo(() => {
     const byPerson = new Map<string, { name: string; colour: string }>();
     for (const v of presence.viewers)
@@ -1758,7 +1759,6 @@ export function Board() {
         {detailImage && (
           <Detail
             image={detailImage}
-            originalUrl={api.originalUrl(detailImage.id)}
             saveState={detailSaveState}
             onSetProperty={setDetailProperty}
             onRemoveProperty={removeDetailProperty}

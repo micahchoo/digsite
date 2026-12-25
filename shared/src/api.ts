@@ -80,6 +80,8 @@ export type BoardSummary = {
   groupId: string;
   sheetCount: number;
   lastActivity: string | null;
+  /** Up to three of its newest pictures, when asked with `previews=1`. */
+  previewImageIds?: string[];
 };
 export type ListBoardsResponse = BoardSummary[];
 
@@ -215,6 +217,10 @@ export type GetBoardAllowlistResponse = { groupId: string; members: Member[] };
 // `sort` param passed alongside it (via ensureRank first).
 export type BoardImageWithRank = BoardImage & { rank?: number };
 export type ListBoardImagesByIdsResponse = { images: BoardImageWithRank[] };
+// POST /boards/:id/images/by-ids: the same answer for a list too long for
+// a URL, up to IDS_CAP of them.
+export type BoardImagesByIdsRequest = { sort: string; ids: string[] };
+export const IDS_CAP = 5000;
 
 // Phase 2 section 4: GET /boards/:id/relations — distinct relations across
 // every sheet's own edges on this board, for the Explore panel's relation
@@ -366,8 +372,9 @@ export type SheetSummary = {
   id: string;
   name: string;
   createdAt: string;
-  /** Who has been in it, most recent first, five at most. */
-  participants: Participant[];
+  /** Who has been in it, most recent first, five at most. Absent when the
+   * list was asked for without them (`?participants=0`). */
+  participants?: Participant[];
   imageCount: number;
   savedAt: string | null;
   archived: boolean;
@@ -449,6 +456,9 @@ export type GetSheetResponse = {
   id: string;
   name: string;
   boardId: string;
+  /** The board's name and group, for the shell around the sheet. */
+  boardName?: string;
+  groupId?: string;
   images: SheetImage[];
   // Phase 2 section 6: additive — null until the sheet's first snapshot.
   savedAt: string | null;
@@ -460,6 +470,8 @@ export type GetSheetForeignResponse = Foreign;
 // GET /sheets/:id/reach (CONTEXT.md "Reach"): other sheets' edges with one
 // end on this sheet, and the far images they lead to.
 export type GetSheetReachResponse = Reach;
+// GET /sheets/:id/surroundings: both of the above in one answer.
+export type GetSheetSurroundingsResponse = { foreign: Foreign; reach: Reach };
 
 export type GetSheetRowsResponse = { regions: RegionRow[]; edges: EdgeRow[] };
 

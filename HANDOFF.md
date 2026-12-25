@@ -4,6 +4,54 @@ Updated 2026-09-22 after the upload-throughput and interface Luna pass.
 The product repository is `app/`; roadmap: `docs/roadmap.md`.
 Nothing was deployed. The isolated functional preview uses ports 5292/8892.
 
+## Performance pass and three old defects (2026-12-24 to 25)
+
+Twelve rounds of "what costs money or makes people wait". A second agent
+attacked every idea before it was built. Rounds 11 and 12 shipped nothing,
+so the search is over. Not deployed yet.
+
+**Defects found on the way, all older than the pass, all fixed**
+- A sheet stopped saving after one lost connection, two people drawing at
+  the same moment kept one person's work, and a failed save was not tried
+  again: `.claude/rules/sheet-stays-in-its-room.md`.
+- Two jobs of one kind and board, returned together after a worker died,
+  stopped every background job for good: `jobs-are-scheduled.md`.
+
+**What changed for a reader of the code**
+- Property keys, sections and property types are kept per order build; one
+  shared load per order and per coarse sort (`ranks.ts`, `coarse-cache.ts`).
+- `boardChanged(board, sorts?)` marks only the sorts a change can move;
+  `changeBoard` commits a write and its mark together (`change.ts`).
+- A coarse redraw that a change overtook stops (`materialise.ts`).
+- Previews are WebP; tiles are palette PNG (`tile-encoding.ts`); pages load
+  lazily (`web/src/pages/lazy-pages.ts`); pollers stop in a hidden tab.
+- Copying and downloading hold one original at a time.
+
+**To deploy**
+- Migrations 0033 and 0034 (indexes) run at start. Server and web can go in
+  either order.
+- The gzip lines in `deploy/PORTAINER.md` go into nginx-proxy-manager by hand.
+
+**Refuted: do not try again without new facts**
+Caching or folding the session and access reads; batching upload
+statements; counts in `GET /boards/:id`; 256 px thumbnails; longer max-age;
+incremental duplicate sweep; a second worker loop; a materialised position
+table; statement timeouts; delaying the annotated mark. `maxRequests: 10` on
+the TileLayer saves about 0.1 s at 120 ms RTT for a third more requests in a
+pan, and nothing on a LAN: take it only if users are far away.
+
+**Known, not fixed**
+- A redraw of a million-image board peaks near 8 GB, before and after this
+  pass; the compose cap is 4 GB.
+- Invert selection covers the first 500 images only: `invertSelection` asks
+  for all, and `GET /boards/:id/images` caps `count` at 500.
+- Closing the tab while offline, or within 100 ms of the last edit, loses it.
+- Originals over 4096 px are stored as PNG, about 26 MB each.
+- `meaning/arrangement.ts#arrange` blocks its event loop, 9 s at 100k images.
+- `docker-compose` sets no log limit; nothing schedules the backups.
+- Twice, under heavy load, a browser page opened and never started; not
+  reproduced in over 300 loads of the old and the new code.
+
 ## The web as a view; board clicks (2026-09-24, the same third session)
 
 - The web is the board's other view (`board/WebView.tsx`, Map | Web beside

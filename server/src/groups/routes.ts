@@ -34,7 +34,13 @@ import {
   sheetsForGroupListing,
   statsForGroupListing,
 } from '../access/index.ts';
-import { groupsOfUser, memberIdOf, membersOfGroup } from '../access/reads.ts';
+import {
+  groupNameOf,
+  groupsOfUser,
+  memberCountOf,
+  memberIdOf,
+  membersOfGroup,
+} from '../access/reads.ts';
 import { auth } from '../auth.ts';
 import { pool } from '../db/pool.ts';
 import { env } from '../env.ts';
@@ -123,12 +129,15 @@ export function registerGroupRoutes(router: Router) {
     const userId = requireAuth(ctx);
     const orgId = param(ctx, 'id');
     const member = await groupForViewing(userId, orgId);
-    const group = (await groupsOfUser(userId)).find((g) => g.id === orgId);
+    const [name, storage] = await Promise.all([
+      groupNameOf(orgId),
+      storageOf(orgId),
+    ]);
     const response: GetGroupResponse = {
       id: orgId,
-      name: group?.name ?? '',
+      name,
       role: member.role as Role,
-      storage: await storageOf(orgId),
+      storage,
     };
     json(ctx.res, 200, response);
   });
@@ -433,11 +442,14 @@ export function registerGroupRoutes(router: Router) {
     const orgId = param(ctx, 'id');
     const includeArchived = ctx.url.searchParams.get('archived') === '1';
     const rows = await sheetsForGroupListing(userId, orgId, includeArchived);
-    const people = await participantsOf(rows.map((r) => r.id));
+    const people =
+      ctx.url.searchParams.get('participants') === '0'
+        ? null
+        : await participantsOf(rows.map((r) => r.id));
     const response: ListGroupThreadsResponse = rows.map(
       (r): GroupThreadSummary => ({
         id: r.id,
-        participants: people.get(r.id) ?? [],
+        ...(people ? { participants: people.get(r.id) ?? [] } : {}),
         boardId: r.board_id,
         boardName: r.board_name,
         name: r.name,
@@ -483,17 +495,16 @@ export function registerGroupRoutes(router: Router) {
   // GET /groups/:id/stats (docs/phases/6-product.md, docs/ux/design.md
   // §4.3's visitor-counter strip): images/sheets over visible boards only
   // (access/index.ts#statsForGroupListing); members is the group's own
-  // membership count (access/reads.ts#membersOfGroup) — no board
+  // membership count (access/reads.ts#memberCountOf) — no board
   // visibility question for that one, every member of the group counts.
   router.get('/groups/:id/stats', async (ctx) => {
     const userId = requireAuth(ctx);
     const orgId = param(ctx, 'id');
     const boardStats = await statsForGroupListing(userId, orgId);
-    const members = await membersOfGroup(orgId);
     const response: GroupStatsResponse = {
       images: boardStats.images,
       sheets: boardStats.sheets,
-      members: members.length,
+      members: await memberCountOf(orgId),
     };
     json(ctx.res, 200, response);
   });

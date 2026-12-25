@@ -1,6 +1,6 @@
 import {
   DEFAULT_SORT,
-  type GetSheetReachResponse,
+  type GetSheetSurroundingsResponse,
   dataOf,
   fileId,
   sortId,
@@ -23,6 +23,7 @@ import { api } from '../lib/api.ts';
 import { useSession } from '../lib/auth.ts';
 import { modalOpen } from '../lib/modal.ts';
 import { usePreferences } from '../lib/preferences.ts';
+import { sharedRead } from '../lib/shared-read.ts';
 import { useVocabulary, withLocalTerms } from '../lib/vocabulary.ts';
 import { ConnectLayer } from './ConnectLayer.tsx';
 import { DrawLayer } from './DrawLayer.tsx';
@@ -64,7 +65,10 @@ import { useSheetTools } from './use-sheet-tools.ts';
 
 type SheetInfo = Awaited<ReturnType<typeof api.getSheet>>;
 const ZERO_VIEWPORT: Viewport = { scrollX: 0, scrollY: 0, zoom: 1 };
-const NO_REACH: GetSheetReachResponse = { edges: [], images: [] };
+const NO_SURROUNDINGS: GetSheetSurroundingsResponse = {
+  foreign: { regions: [], edges: [] },
+  reach: { edges: [], images: [] },
+};
 
 export function Sheet() {
   const { id } = useParams<{ id: string }>();
@@ -153,8 +157,15 @@ export function Sheet() {
       setViewport(canvasRef.current?.viewport() ?? ZERO_VIEWPORT);
     },
   });
-  const foreign = useForeignShapes(sheetId, sceneElements);
-  const reach = usePolled(sheetId, api.getSheetReach, NO_REACH);
+  // The projection, not the scene (CONTEXT.md "Projection": seconds of lag,
+  // by design): the owning sheet's snapshot debounce plus this poll.
+  const surroundings = usePolled(
+    sheetId,
+    api.getSheetSurroundings,
+    NO_SURROUNDINGS,
+  );
+  const { foreign: foreignRows, reach } = surroundings.value;
+  const foreign = useForeignShapes(foreignRows, sceneElements);
   const { tools, tool, setTool, selectedForeignId } = useSheetTools({
     sheetId,
     getHandle: () => canvasRef.current,
@@ -193,7 +204,9 @@ export function Sheet() {
     // hang on "loading…" forever — this call had no `.catch()` at all.
     void (async () => {
       try {
-        const info = await api.getSheet(sheetId);
+        const info = await sharedRead(`sheet ${sheetId}`, () =>
+          api.getSheet(sheetId),
+        );
         if (cancelled) return;
         setSheetInfo(info);
         imageMetaRef.current = new Map(info.images.map((img) => [img.id, img]));
@@ -212,7 +225,7 @@ export function Sheet() {
     if (!boardId) return;
     let cancelled = false;
     void api
-      .listSheets(boardId)
+      .listSheetNames(boardId)
       .then((sheets) => {
         if (!cancelled) setBoardSheets(sheets);
       })
@@ -377,7 +390,7 @@ export function Sheet() {
     const counts = new Map<string, number>();
     const add = (relation: string) =>
       counts.set(relation, (counts.get(relation) ?? 0) + 1);
-    for (const edge of foreign.rows.edges) add(edge.relation);
+    for (const edge of foreignRows.edges) add(edge.relation);
     for (const element of sceneElements) {
       if (element.isDeleted) continue;
       const data = dataOf(element);
@@ -730,6 +743,12 @@ export function Sheet() {
           wheel={wheelPreference}
           onChange={onCanvasChange}
         />
+        {room.offline && (
+          <output className="sheet-offline" data-testid="sheet-offline">
+            Not connected. Your changes are not saved yet. Keep this page open:
+            they are saved when the connection comes back.
+          </output>
+        )}
         <DrawLayer
           tool={tool}
           tools={tools}
@@ -789,14 +808,14 @@ export function Sheet() {
           peers={peerCursorList}
         />
         <Reach
-          rows={reach.value}
+          rows={reach}
           elements={sceneElements}
           viewport={viewport}
           onBring={async (imageId) => {
             await api.addSheetImages(sheetInfo.boardId, sheetId, {
               imageIds: [imageId],
             });
-            reach.refresh();
+            surroundings.refresh();
           }}
         />
         <button
@@ -891,7 +910,7 @@ export function Sheet() {
         inspector={{
           selected,
           elements: sceneElements,
-          foreign: foreign.rows,
+          foreign: foreignRows,
           sheetName: sheetInfo.name,
           labelTerms,
           relationTerms,

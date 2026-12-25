@@ -11,11 +11,20 @@ import { signStored } from './stamps.ts';
 /** The stored scene as a client receives it, stamps signed as stored
  * (stamps.ts#signStored), so a client echoing it keeps each claim's author. */
 export async function getSnapshotElements(sheetId: string): Promise<unknown[]> {
+  return (await getSnapshotsElements([sheetId])).get(sheetId) ?? [];
+}
+
+/** The same for many sheets at once; a sheet never saved is absent. */
+export async function getSnapshotsElements(
+  sheetIds: string[],
+): Promise<Map<string, unknown[]>> {
   const { rows } = await pool.query(
-    'SELECT elements FROM sheet_snapshots WHERE sheet_id = $1',
-    [sheetId],
+    'SELECT sheet_id, elements FROM sheet_snapshots WHERE sheet_id = ANY($1::uuid[])',
+    [sheetIds],
   );
-  return rows.length ? signStored(rows[0].elements, sheetId) : [];
+  return new Map(
+    rows.map((r) => [r.sheet_id, signStored(r.elements, r.sheet_id)]),
+  );
 }
 
 export type SaveResult = {
@@ -53,41 +62,46 @@ export async function saveSnapshotAndProjectInTransaction(
   await client.query('DELETE FROM regions WHERE sheet_id = $1', [sheetId]);
   await client.query('DELETE FROM edges WHERE sheet_id = $1', [sheetId]);
 
-  for (const r of projected.regions) {
+  // One statement per table, not per claim: this runs 1.5 s after every
+  // pause in an edit, inside a transaction that holds the sheet's row.
+  const { regions, edges } = projected;
+  if (regions.length > 0) {
     await client.query(
-      `INSERT INTO regions (id, sheet_id, source_id, image_id, fx, fy, fw, fh, label, properties)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      `INSERT INTO regions (sheet_id, id, source_id, image_id, fx, fy, fw, fh, label, properties)
+       SELECT $1, * FROM unnest($2::text[], $3::text[], $4::uuid[],
+         $5::float8[], $6::float8[], $7::float8[], $8::float8[], $9::text[], $10::jsonb[])`,
       [
-        r.id,
-        r.sheetId,
-        r.sourceId,
-        r.imageId,
-        r.fx,
-        r.fy,
-        r.fw,
-        r.fh,
-        r.label,
-        JSON.stringify(r.properties),
+        sheetId,
+        regions.map((r) => r.id),
+        regions.map((r) => r.sourceId),
+        regions.map((r) => r.imageId),
+        regions.map((r) => r.fx),
+        regions.map((r) => r.fy),
+        regions.map((r) => r.fw),
+        regions.map((r) => r.fh),
+        regions.map((r) => r.label),
+        regions.map((r) => JSON.stringify(r.properties)),
       ],
     );
   }
-  for (const e of projected.edges) {
+  if (edges.length > 0) {
     await client.query(
-      `INSERT INTO edges (id, sheet_id, source_id, src_image_id, src_region_source_id, dst_image_id, dst_region_source_id, direction, relation, properties, confidence, note)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      `INSERT INTO edges (sheet_id, id, source_id, src_image_id, src_region_source_id, dst_image_id, dst_region_source_id, direction, relation, properties, confidence, note)
+       SELECT $1, * FROM unnest($2::text[], $3::text[], $4::uuid[], $5::text[], $6::uuid[],
+         $7::text[], $8::text[], $9::text[], $10::jsonb[], $11::text[], $12::text[])`,
       [
-        e.id,
-        e.sheetId,
-        e.sourceId,
-        e.source.imageId,
-        e.source.regionSourceId ?? null,
-        e.target.imageId,
-        e.target.regionSourceId ?? null,
-        e.direction,
-        e.relation,
-        JSON.stringify(e.properties),
-        e.confidence,
-        e.note,
+        sheetId,
+        edges.map((e) => e.id),
+        edges.map((e) => e.sourceId),
+        edges.map((e) => e.source.imageId),
+        edges.map((e) => e.source.regionSourceId ?? null),
+        edges.map((e) => e.target.imageId),
+        edges.map((e) => e.target.regionSourceId ?? null),
+        edges.map((e) => e.direction),
+        edges.map((e) => e.relation),
+        edges.map((e) => JSON.stringify(e.properties)),
+        edges.map((e) => e.confidence),
+        edges.map((e) => e.note),
       ],
     );
   }

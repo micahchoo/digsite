@@ -1,8 +1,7 @@
 // The pixels a report file carries: each picture once, as a JPEG no longer
-// than PICTURE_SIDE on its long side. The sheet's previews are PNGs of up
-// to 1024 px (GET /images/:id/preview), which is 1-3 MB for a photograph;
-// re-encoded, a picture is a tenth of that, so a full sheet of 150 stays a
-// file someone can send. A region's crop is a view of this same copy
+// than PICTURE_SIDE on its long side. The sheet's previews are WebP, or
+// PNG when only a ladder cell is left (GET /images/:id/preview); one known
+// format, whatever the server sent, is what a file read years later needs. A region's crop is a view of this same copy
 // (shared/report/document.ts), so the long side bounds every crop too.
 import type { ReportImage } from '@digsite/shared';
 
