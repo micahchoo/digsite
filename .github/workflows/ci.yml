@@ -65,7 +65,10 @@ jobs:
       - name: Unit tests
         run: bun run test
 
+      # From e2e/, where playwright is a dependency: at the root bunx fetches
+      # the newest release, whose browser is not the one bun.lock's needs.
       - name: Install Playwright browsers
+        working-directory: e2e
         run: bunx playwright install --with-deps chromium
 
       # docs/phases/5-hardening.md section 6: a fresh database per run —
